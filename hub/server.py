@@ -1133,8 +1133,9 @@ def start_wal_checkpoint_worker():
     t = threading.Thread(target=_checkpoint_loop, daemon=True)
     t.start()
 
-# 大屏与资产统计实时内存镜像缓存 (由后台轻量守护线程预计算，API 0 毫秒内存直出)
+# 大屏与资产统计实时内存镜像缓存 (由后台轻量守护线程按变更节流预计算，API 0 毫秒内存直出)
 _STATS_LOCK = threading.Lock()
+_STATS_MUTATION_VER = 1
 _CACHED_DOMAIN_STATS = {
     "total_available": 0,
     "total_starred": 0,
@@ -1144,43 +1145,77 @@ _CACHED_DOMAIN_STATS = {
     "mode_stats": {}
 }
 
+def mark_stats_dirty():
+    """标记 domains 表发生变更，唤醒统计聚合线程按需刷新（空闲期间 0 空转）"""
+    global _STATS_MUTATION_VER
+    with _STATS_LOCK:
+        _STATS_MUTATION_VER += 1
+
 def start_stats_aggregator_worker():
-    """后台轻量定时预计算全表大盘统计（每 4 秒刷新一次），彻底终结 HTTP 请求中的百万行锁竞争与等待"""
+    """后台按需节流预计算大盘统计：有变更时最多每 10 秒刷新一次，无变更时完全静默（仅 10 分钟兜底校准）"""
     def _loop():
         # 启动后微延时 0.5s 立即预热第一轮
         time.sleep(0.5)
+        last_computed_ver = 0
+        last_refresh_ts = 0.0
+        last_bj_day = -1
+
         while True:
             try:
+                now = time.time()
+                bj_day = int((now + 8 * 3600) // 86400)
+                with _STATS_LOCK:
+                    cur_ver = _STATS_MUTATION_VER
+
+                is_dirty = (cur_ver != last_computed_ver) or (bj_day != last_bj_day)
+                need_fallback = (now - last_refresh_ts) >= 600.0
+
+                # 1. 空闲无变更且未到 10 分钟兜底时间：彻底跳过，0 SQL 0 CPU
+                if not is_dirty and not need_fallback:
+                    time.sleep(2.0)
+                    continue
+
+                # 2. 高速入库期节流：距上次刷新不足 10 秒时暂缓，避免频繁全索引扫描吃满单核
+                if last_computed_ver != 0 and (now - last_refresh_ts) < 10.0:
+                    time.sleep(2.0)
+                    continue
+
                 with get_db() as conn:
                     cur = conn.cursor()
-                    cur.execute("""
-                        SELECT 
-                            COUNT(CASE WHEN status = 'available' THEN 1 END),
-                            COUNT(CASE WHEN is_starred = 1 THEN 1 END),
-                            COUNT(CASE WHEN status = 'purchased' THEN 1 END),
-                            COUNT(CASE WHEN status = 'registered' THEN 1 END)
-                        FROM domains;
-                    """)
-                    c_row = cur.fetchone()
+
+                    # 分别走各自索引范围扫描（仅几十行，耗时 < 1ms），避免千万行全表 CASE 扫描
+                    cur.execute("SELECT COUNT(*) FROM domains WHERE is_starred = 1;")
+                    t_starred = cur.fetchone()[0]
+
+                    cur.execute("SELECT COUNT(*) FROM domains WHERE status = 'purchased';")
+                    t_purchased = cur.fetchone()[0]
+
+                    cur.execute("SELECT COUNT(*) FROM domains WHERE status = 'registered';")
+                    t_registered = cur.fetchone()[0]
 
                     # 走 idx_domains_status_created 覆盖二分检索
                     cur.execute("SELECT COUNT(*) FROM domains WHERE status = 'available' AND created_at >= datetime(date('now', '+8 hours'), '-8 hours');")
                     t_found = cur.fetchone()[0]
 
-                    # 走 idx_domains_mode_status_created 覆盖索引快速分组
+                    # 走 idx_domains_mode_status_created 覆盖索引快速分组，并直接汇总得出 total_available（省掉重复扫表）
                     cur.execute("SELECT mode, COUNT(*) as cnt FROM domains WHERE status = 'available' GROUP BY mode;")
                     m_stats = {row["mode"] or "unknown": row["cnt"] for row in cur.fetchall()}
+                    t_available = sum(m_stats.values())
 
                     with _STATS_LOCK:
-                        _CACHED_DOMAIN_STATS["total_available"] = c_row[0]
-                        _CACHED_DOMAIN_STATS["total_starred"] = c_row[1]
-                        _CACHED_DOMAIN_STATS["total_purchased"] = c_row[2]
-                        _CACHED_DOMAIN_STATS["total_registered"] = c_row[3]
+                        _CACHED_DOMAIN_STATS["total_available"] = t_available
+                        _CACHED_DOMAIN_STATS["total_starred"] = t_starred
+                        _CACHED_DOMAIN_STATS["total_purchased"] = t_purchased
+                        _CACHED_DOMAIN_STATS["total_registered"] = t_registered
                         _CACHED_DOMAIN_STATS["today_found"] = t_found
                         _CACHED_DOMAIN_STATS["mode_stats"] = m_stats
+
+                last_computed_ver = cur_ver
+                last_refresh_ts = time.time()
+                last_bj_day = bj_day
             except Exception:
                 pass
-            time.sleep(4.0)
+            time.sleep(2.0)
 
     t = threading.Thread(target=_loop, daemon=True)
     t.start()
@@ -1577,6 +1612,7 @@ def start_batch_recheck(mode="all", nodes=None):
                         WHERE domain = ?;
                         """, (reason, dom))
                 conn.commit()
+            mark_stats_dirty()
 
         try:
             node_count = len(assigned_nodes) if assigned_nodes else 1
@@ -2690,6 +2726,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     conn.commit()
 
                 if added > 0:
+                    mark_stats_dirty()
                     first_dom = domains_to_add[0] if isinstance(domains_to_add[0], str) else domains_to_add[0].get("domain", "")
                     dom_summary = f"{first_dom} 等 {added} 个" if added > 1 else first_dom
                     sys.stderr.write(f"[{get_beijing_time_str()}] [🎯 资产入库] 节点 【{node_id}】 成功上报可用域名: {dom_summary}\n")
@@ -2945,6 +2982,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     final_starred = r[0] if r else 0
                 conn.commit()
 
+            mark_stats_dirty()
             self.send_json({"code": 0, "msg": "更新成功", "is_starred": final_starred})
             return
 
@@ -2961,6 +2999,8 @@ class HubHandler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE domains SET reason = ? WHERE domain = ?;", (reason, domain))
                 conn.commit()
 
+            if not is_avail:
+                mark_stats_dirty()
             self.send_json({
                 "code": 0,
                 "data": {
@@ -3166,6 +3206,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     _CACHED_DOMAIN_STATS["total_starred"] = _CACHED_DOMAIN_STATS.get("total_starred", 0) + 1
                 else:
                     _CACHED_DOMAIN_STATS["total_starred"] = max(0, _CACHED_DOMAIN_STATS.get("total_starred", 0) - 1)
+            mark_stats_dirty()
 
             msg = "已成功加入星标收藏！" if is_starred else "已取消星标收藏"
             self.send_json({"code": 0, "msg": msg, "domain": target_domain, "is_starred": is_starred})
@@ -3180,6 +3221,7 @@ class HubHandler(BaseHTTPRequestHandler):
                 with get_db() as conn:
                     conn.execute("UPDATE domains SET status = 'registered', reason = ?, updated_at = CURRENT_TIMESTAMP WHERE domain = ?;", (reason, target_domain))
                     conn.commit()
+            mark_stats_dirty()
             self.send_json({"code": 0, "msg": "本地状态已同步为已注册", "domain": target_domain})
             return
 
@@ -3206,6 +3248,9 @@ class HubHandler(BaseHTTPRequestHandler):
                     cur.execute(f"DELETE FROM domains WHERE domain IN ({placeholders});", domains_to_del)
                     del_count = cur.rowcount
                     conn.commit()
+
+            if del_count > 0:
+                mark_stats_dirty()
 
             self.send_json({
                 "code": 0,
