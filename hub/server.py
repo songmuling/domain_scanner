@@ -26,6 +26,12 @@ from datetime import datetime, timezone, timedelta
 import threading
 import concurrent.futures
 
+try:
+    from mem_index import MemDomainIndex, HAS_NUMPY
+except ImportError:
+    MemDomainIndex = None
+    HAS_NUMPY = False
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -1295,6 +1301,26 @@ start_wal_checkpoint_worker()
 start_stats_aggregator_worker()
 start_fts_backfill_worker()
 
+MEM_INDEX = MemDomainIndex() if MemDomainIndex is not None else None
+
+def start_mem_index_loader():
+    """后台异步加载千万级全内存列式位图索引（不阻塞主端口启动，加载完毕后自动接管查询）"""
+    if MEM_INDEX is None or not HAS_NUMPY:
+        print(f"[{get_beijing_time_str()}] [MemIndex] 未检测到 NumPy，将继续使用 SQLite 引擎")
+        return
+    def _loader():
+        time.sleep(1.0)
+        try:
+            print(f"[{get_beijing_time_str()}] [MemIndex] 正在后台预加载全内存列式位图搜索引擎...")
+            ok = MEM_INDEX.load_from_sqlite(DB_PATH)
+            if ok:
+                print(f"[{get_beijing_time_str()}] ⚡ [MemIndex] 全内存列式位图引擎就绪: 已加载 {MEM_INDEX.count:,} 条资产 (耗时 {MEM_INDEX.load_cost}s)")
+        except Exception as e:
+            sys.stderr.write(f"[{get_beijing_time_str()}] [MemIndex] 加载异常 (已自动降级为 SQLite): {e}\n")
+    threading.Thread(target=_loader, daemon=True).start()
+
+start_mem_index_loader()
+
 def get_current_token():
     env_token = os.environ.get("HUB_TOKEN", "").strip()
     if env_token:
@@ -1635,6 +1661,10 @@ def start_batch_recheck(mode="all", nodes=None):
                         """, (reason, dom))
                 conn.commit()
             mark_stats_dirty()
+            if MEM_INDEX is not None and MEM_INDEX.ready:
+                for dom, is_avail, _ in items:
+                    if not is_avail:
+                        MEM_INDEX.update_status(dom, status="registered")
 
         try:
             node_count = len(assigned_nodes) if assigned_nodes else 1
@@ -2238,10 +2268,47 @@ class HubHandler(BaseHTTPRequestHandler):
 
         # 6. 域名分页与智能筛选 API
         if path == "/api/domains":
-            where_sql, bind_params = build_domain_filters(params)
-
             page = max(1, int(params.get("page", ["1"])[0]))
             limit = min(200, max(10, int(params.get("limit", ["50"])[0])))
+
+            # 优先走全内存列式位图搜索引擎 (5~30ms 毫秒级直出，支持翻页缓存)
+            if MEM_INDEX is not None and MEM_INDEX.ready:
+                try:
+                    mem_res = MEM_INDEX.query(params, {
+                        "resolve_candidate_modes": resolve_candidate_modes,
+                        "is_template_pattern": is_template_pattern,
+                        "compile_template_for_search": compile_template_for_search,
+                        "parse_template": parse_template,
+                    })
+                    if mem_res is not None:
+                        total_count, page_doms = mem_res
+                        if not page_doms:
+                            raw_domains = []
+                        else:
+                            with get_db() as conn:
+                                cur = conn.cursor()
+                                ph = ",".join("?" for _ in page_doms)
+                                cur.execute(f"""
+                                SELECT domain, mode, node_id, status, is_starred, reason, datetime(created_at, '+8 hours') as created_at
+                                FROM domains
+                                WHERE domain IN ({ph});
+                                """, page_doms)
+                                row_map = {r["domain"]: dict(r) for r in cur.fetchall()}
+                                raw_domains = [row_map[d] for d in page_doms if d in row_map]
+                        self.send_json({
+                            "code": 0,
+                            "data": {
+                                "total": total_count,
+                                "page": page,
+                                "limit": limit,
+                                "list": raw_domains
+                            }
+                        })
+                        return
+                except Exception as e:
+                    sys.stderr.write(f"[{get_beijing_time_str()}] [MemIndex] 查询异常，回退 SQLite: {e}\n")
+
+            where_sql, bind_params = build_domain_filters(params)
             offset = (page - 1) * limit
 
             has_complex_filters = bool(
@@ -2758,6 +2825,8 @@ class HubHandler(BaseHTTPRequestHandler):
                                 feats["has_vowel"], feats["is_clean"]
                             ))
                             added += 1
+                            if MEM_INDEX is not None and MEM_INDEX.ready:
+                                MEM_INDEX.upsert_domain(d_name, d_mode, "available", None, feats)
                         except Exception:
                             pass
                     conn.commit()
@@ -3020,6 +3089,11 @@ class HubHandler(BaseHTTPRequestHandler):
                 conn.commit()
 
             mark_stats_dirty()
+            if MEM_INDEX is not None and MEM_INDEX.ready:
+                if "starred" in data or data.get("status") in ("starred", "unstarred"):
+                    MEM_INDEX.update_status(domain, is_starred=final_starred)
+                else:
+                    MEM_INDEX.update_status(domain, status=data.get("status", "available"))
             self.send_json({"code": 0, "msg": "更新成功", "is_starred": final_starred})
             return
 
@@ -3038,6 +3112,8 @@ class HubHandler(BaseHTTPRequestHandler):
 
             if not is_avail:
                 mark_stats_dirty()
+                if MEM_INDEX is not None and MEM_INDEX.ready:
+                    MEM_INDEX.update_status(domain, status="registered")
             self.send_json({
                 "code": 0,
                 "data": {
@@ -3244,6 +3320,8 @@ class HubHandler(BaseHTTPRequestHandler):
                 else:
                     _CACHED_DOMAIN_STATS["total_starred"] = max(0, _CACHED_DOMAIN_STATS.get("total_starred", 0) - 1)
             mark_stats_dirty()
+            if MEM_INDEX is not None and MEM_INDEX.ready:
+                MEM_INDEX.upsert_domain(target_domain, mode_val, "available", is_starred, feats)
 
             msg = "已成功加入星标收藏！" if is_starred else "已取消星标收藏"
             self.send_json({"code": 0, "msg": msg, "domain": target_domain, "is_starred": is_starred})
@@ -3259,6 +3337,8 @@ class HubHandler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE domains SET status = 'registered', reason = ?, updated_at = CURRENT_TIMESTAMP WHERE domain = ?;", (reason, target_domain))
                     conn.commit()
             mark_stats_dirty()
+            if MEM_INDEX is not None and MEM_INDEX.ready:
+                MEM_INDEX.update_status(target_domain, status="registered")
             self.send_json({"code": 0, "msg": "本地状态已同步为已注册", "domain": target_domain})
             return
 
@@ -3288,6 +3368,8 @@ class HubHandler(BaseHTTPRequestHandler):
 
             if del_count > 0:
                 mark_stats_dirty()
+                if MEM_INDEX is not None and MEM_INDEX.ready:
+                    MEM_INDEX.delete_domains(domains_to_del)
 
             self.send_json({
                 "code": 0,
