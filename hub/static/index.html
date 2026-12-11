@@ -1009,6 +1009,12 @@
 
         <!-- 右侧操作与重置 -->
         <div class="flex items-center gap-2 shrink-0">
+          <button type="button" @click="page = 1; fetchDomains()" :disabled="loading"
+            class="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 rounded-lg border border-indigo-500 transition flex items-center gap-1 cursor-pointer shadow-sm">
+            <span v-if="loading" class="animate-spin inline-block">⏳</span>
+            <span v-else>🔍</span>
+            <span>{{ loading ? '搜索中...' : '搜索' }}</span>
+          </button>
           <button v-if="hasActiveFilter" @click="resetFilters"
             class="px-2.5 py-1.5 text-xs text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-lg border border-slate-700 transition flex items-center gap-1">
             <span>↺</span> 重置
@@ -2978,13 +2984,20 @@
               exclude_rare: excludeRare.value ? '1' : '0'
             });
             const res = await fetch(`/api/domains?${params.toString()}`);
+            if (!res.ok) {
+              showToast(`查询失败 (HTTP ${res.status})，请缩小范围重试`);
+              return;
+            }
             const data = await res.json();
             if (data.code === 0) {
               domainList.value = data.data.list.map(d => ({ ...d, rechecking: false }));
               totalDomains.value = data.data.total;
+            } else {
+              showToast(data.msg || '查询失败');
             }
           } catch (e) {
             console.error('fetchDomains err', e);
+            showToast('查询超时或网络异常，请重试');
           } finally {
             loading.value = false;
           }

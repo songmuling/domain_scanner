@@ -635,6 +635,8 @@ def compile_template_for_search(pattern_str):
 
     regex_parts = []
     fts_literals = []
+    glob_parts = []
+    glob_possible = True
 
     for slot in slots:
         opt_lens = [len(opt) for opt in slot]
@@ -659,28 +661,47 @@ def compile_template_for_search(pattern_str):
         if len(slot) == 1:
             val = slot[0]
             regex_parts.append(re.escape(val))
+            if glob_possible and not any(c in val for c in "*?[]"):
+                glob_parts.append(val.lower())
+            else:
+                glob_possible = False
         else:
             s_set = set(slot)
             if s_set == LETTERS_SET:
                 regex_parts.append("[a-z]")
+                glob_parts.append("[a-z]")
             elif s_set == DIGITS_SET:
                 regex_parts.append("[0-9]")
+                glob_parts.append("[0-9]")
             elif s_set == VOWELS_SET:
                 regex_parts.append("[aeiou]")
+                glob_parts.append("[aeiou]")
             elif s_set == CONSONANTS_SET:
                 regex_parts.append("[bcdfghjklmnpqrstvwxyz]")
+                glob_parts.append("[bcdfghjklmnpqrstvwxyz]")
             elif s_set == ALPHANUM_SET:
                 regex_parts.append("[a-z0-9]")
+                glob_parts.append("[0-9a-z]")
             elif all(len(x) == 1 for x in slot):
                 regex_parts.append("[" + re.escape("".join(sorted(slot))) + "]")
+                if glob_possible and all(x.isalnum() for x in slot):
+                    glob_parts.append("[" + "".join(sorted(slot)) + "]")
+                else:
+                    glob_possible = False
             else:
                 regex_parts.append("(?:" + "|".join(re.escape(x) for x in slot) + ")")
+                glob_possible = False
 
     regex_body = "".join(regex_parts)
     if suffix_target:
         regex_full = f"^{regex_body}\\.{re.escape(suffix_target)}$"
     else:
         regex_full = f"^{regex_body}\\.[a-z0-9\\-]+$"
+
+    glob_full = None
+    if glob_possible and glob_parts:
+        glob_body = "".join(glob_parts)
+        glob_full = f"{glob_body}.{suffix_target}" if suffix_target else f"{glob_body}.*"
 
     candidate_modes = []
     if min_len == max_len and min_len in (3, 4, 5, 6):
@@ -721,6 +742,7 @@ def compile_template_for_search(pattern_str):
 
     return {
         "regex": regex_full,
+        "glob": glob_full,
         "candidate_modes": candidate_modes,
         "fts_literals": fts_literals,
         "min_len": min_len,
@@ -1697,6 +1719,17 @@ def build_domain_filters(params):
     suffix = params.get("suffix", [""])[0].strip().lower()
     exclude_chars = params.get("exclude_chars", [""])[0].strip()
 
+    # 若启用了高选择性雷达特征条件 (连字/顺子/形态)，用 +mode 防止 SQLite 误走千万行 mode 索引
+    _r_cnt = params.get("repeat_count", [""])[0].strip()
+    _s_cnt = params.get("seq_count", [""])[0].strip()
+    _pat = params.get("pattern", [""])[0].strip().lower()
+    has_selective_radar = (
+        (_r_cnt.isdigit() and int(_r_cnt) >= 2) or
+        (_s_cnt.isdigit() and int(_s_cnt) >= 2) or
+        bool(_pat)
+    )
+    mode_col = "+mode" if has_selective_radar else "mode"
+
     where_clauses = []
     bind_params = []
 
@@ -1736,7 +1769,7 @@ def build_domain_filters(params):
         c_modes = resolve_candidate_modes(selected_lengths, chk_letter, chk_digit, chk_hyphen)
         if c_modes:
             placeholders = ",".join("?" for _ in c_modes)
-            where_clauses.append(f"mode IN ({placeholders})")
+            where_clauses.append(f"{mode_col} IN ({placeholders})")
             bind_params.extend(c_modes)
 
         # 双重硬核防护：针对域名主体(去除后缀)追加字符硬过滤，杜绝任何历史遗留错位数据
@@ -1754,7 +1787,7 @@ def build_domain_filters(params):
         elif not chk_letter and not chk_digit:
             where_clauses.append(f"{slug_expr} GLOB '*-*'")
     elif mode and mode != "all":
-        where_clauses.append("mode = ?")
+        where_clauses.append(f"{mode_col} = ?")
         bind_params.append(mode)
 
     # 4. 关键字 (普通全文检索 / 智能定向模板掩码匹配) 及前后缀
@@ -1779,13 +1812,17 @@ def build_domain_filters(params):
                 # 1. 模式候选下推 (若用户未手动强选长度/字符类型)
                 if t_info["candidate_modes"] and not selected_lengths and all_or_none:
                     placeholders = ",".join("?" for _ in t_info["candidate_modes"])
-                    where_clauses.append(f"mode IN ({placeholders})")
+                    where_clauses.append(f"{mode_col} IN ({placeholders})")
                     bind_params.extend(t_info["candidate_modes"])
                 # 2. FTS5 字面量极速预过滤 (若提取到固定字面量子串如 888, vip)
                 if t_info["fts_literals"]:
                     for lit in t_info["fts_literals"]:
                         where_clauses.append("domains.rowid IN (SELECT rowid FROM domains_fts WHERE domain LIKE ?)")
                         bind_params.append(f"%{lit}%")
+                # 2.5 C 语言原生 GLOB 预过滤 (比 Python REGEXP 快数十倍)
+                if t_info.get("glob"):
+                    where_clauses.append("domains.domain GLOB ?")
+                    bind_params.append(t_info["glob"])
                 # 3. 正则表达式精准命中
                 where_clauses.append("domain REGEXP ?")
                 bind_params.append(t_info["regex"])
