@@ -24,7 +24,7 @@ import signal
 import uuid
 
 # 客户端统一版本号 (每次 git commit 时由 .git/hooks/pre-commit 自动刷新为提交时刻的真实时间戳)
-AGENT_VERSION = "26.1214.1622"
+AGENT_VERSION = "26.1214.1627"
 
 # 引入核心扫描器引擎 (优先同目录 scanner.py，保证 agent 独立自包含)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -413,9 +413,10 @@ class HubClient:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def fetch_existing_bloom(self, mode: str, timeout=60):
+    def fetch_existing_bloom(self, mode: str, timeout=180):
         import urllib.parse
-        url = f"{self.hub_url}/api/agent/existing_bloom?mode={urllib.parse.quote(mode or '')}"
+        import zlib
+        url = f"{self.hub_url}/api/agent/existing_bloom?mode={urllib.parse.quote(mode or '')}&compress=1"
         req = urllib.request.Request(
             url,
             headers={
@@ -423,14 +424,16 @@ class HubClient:
                 "X-Hub-Token": self.token
             }
         )
-        for attempt in range(2):
+        for attempt in range(4):
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read()
+                    if raw[:4] != b"BLMF":
+                        raw = zlib.decompress(raw)
                     return scanner.BloomFilter.from_bytes(raw)
             except Exception as e:
-                print(f"[!] 拉取布隆过滤器异常 (尝试 {attempt+1}/2): {e}")
-                time.sleep(2.0)
+                print(f"[!] 拉取布隆过滤器异常 (尝试 {attempt+1}/4): {e}")
+                time.sleep(3.0)
         return None
 
     def register(self):

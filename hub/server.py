@@ -2682,7 +2682,11 @@ class HubHandler(BaseHTTPRequestHandler):
                 self.send_json({"code": 401, "msg": "Unauthorized: 无效或缺失 Token"}, 401)
                 return
             t_mode = params.get("mode", [""])[0].strip()
+            use_zlib = params.get("compress", ["0"])[0] == "1"
             payload, cnt = get_or_build_bloom_bytes(t_mode)
+            if use_zlib and payload:
+                import zlib
+                payload = zlib.compress(payload, level=1)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(payload)))
