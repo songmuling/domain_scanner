@@ -1028,6 +1028,137 @@ class MemDomainIndex:
         payload = build_bloom_from_domains(doms)
         return payload, len(doms), ver
 
+    def build_mode_index_array(self, target_mode: str, length: int, use_letters: bool, use_digits: bool, use_hyphen: bool, suffix: str):
+        """
+        将指定 mode + suffix 的所有本地已收录域名极速转换为全局数学下标 sorted uint64 数组
+        (支持从 [start_idx, end_idx) 瞬间切出 100KB 级精确分片位图)
+        """
+        with self.lock:
+            if not self.ready:
+                return None
+            ver = self._mutation_ver
+            mid = self.mode_to_id.get(target_mode)
+            if mid is None:
+                return np.array([], dtype=np.int64), ver
+
+            mask = ((self.status == STATUS_AVAILABLE) | (self.status == STATUS_PURCHASED)) & (self.mode_id == mid)
+            if suffix == "com":
+                mask &= (self.tld == TLD_COM)
+            elif suffix == "net":
+                mask &= (self.tld == TLD_NET)
+
+            idxs = np.flatnonzero(mask)
+            # 收集 recent_rows 中的新域名
+            recent_doms = []
+            for r in self.recent_rows:
+                if r["status"] in (STATUS_AVAILABLE, STATUS_PURCHASED) and r["mode_id"] == mid:
+                    if (suffix == "com" and r["tld_u8"] == TLD_COM) or (suffix == "net" and r["tld_u8"] == TLD_NET) or (suffix not in ("com", "net")):
+                        recent_doms.append(r["slug"])
+
+            # 纯字母 / 纯数字 / 混合 (无连字符) 走 NumPy 向量化转换，千万行仅 ~0.15s
+            if not use_hyphen and length <= SLUG_WIDTH and len(idxs) > 0:
+                valid_len = idxs[self.slug_len[idxs] == length]
+                if len(valid_len) > 0:
+                    mat = self.slug_bytes[valid_len, :length].astype(np.int64)
+                    if use_letters and not use_digits:
+                        # 'a'=97..122 -> 0..25
+                        ok = np.all((mat >= 97) & (mat <= 122), axis=1)
+                        mat = mat[ok] - 97
+                        base = 26
+                    elif use_digits and not use_letters:
+                        # '0'=48..57 -> 0..9
+                        ok = np.all((mat >= 48) & (mat <= 57), axis=1)
+                        mat = mat[ok] - 48
+                        base = 10
+                    else:
+                        # mix: a-z -> 0..25, 0-9 -> 26..35
+                        is_l = (mat >= 97) & (mat <= 122)
+                        is_d = (mat >= 48) & (mat <= 57)
+                        ok = np.all(is_l | is_d, axis=1)
+                        mat = mat[ok]
+                        is_l = is_l[ok]
+                        mat = np.where(is_l, mat - 97, mat - 48 + 26)
+                        base = 36
+
+                    g_idxs = np.zeros(len(mat), dtype=np.int64)
+                    for col in range(length):
+                        g_idxs = g_idxs * base + mat[:, col]
+                else:
+                    g_idxs = np.array([], dtype=np.int64)
+
+                if recent_doms:
+                    extra = [slug_to_domain_index(s, length, use_letters, use_digits, False) for s in recent_doms]
+                    extra = [x for x in extra if x is not None]
+                    if extra:
+                        g_idxs = np.concatenate([g_idxs, np.array(extra, dtype=np.int64)])
+                return g_idxs, ver
+
+            # 含连字符兜底转换
+            doms = [self.domains_list[int(i)].split(".")[0] for i in idxs] + recent_doms
+            arr = [slug_to_domain_index(s, length, use_letters, use_digits, use_hyphen) for s in doms]
+            arr = [x for x in arr if x is not None]
+            return np.array(arr, dtype=np.int64), ver
+
+
+def slug_to_domain_index(slug: str, length: int, use_letters: bool, use_digits: bool, use_hyphen: bool):
+    """将域名主体逆向映射为 scanner.generate_domain 对应的全局索引"""
+    if len(slug) != length:
+        return None
+    chars = ""
+    if use_letters:
+        chars += "abcdefghijklmnopqrstuvwxyz"
+    if use_digits:
+        chars += "0123456789"
+    if not chars:
+        return None
+    pool_len = len(chars)
+    char_map = {ch: i for i, ch in enumerate(chars)}
+
+    if use_hyphen:
+        if length < 3:
+            return None
+        pos = slug.find("-")
+        if pos <= 0 or pos >= length - 1 or slug.count("-") != 1:
+            return None
+        clean = slug[:pos] + slug[pos + 1:]
+        char_idx = 0
+        for ch in clean:
+            v = char_map.get(ch)
+            if v is None:
+                return None
+            char_idx = char_idx * pool_len + v
+        return char_idx * (length - 2) + (pos - 1)
+    else:
+        idx = 0
+        for ch in slug:
+            v = char_map.get(ch)
+            if v is None:
+                return None
+            idx = idx * pool_len + v
+        return idx
+
+
+def build_shard_bitmap_bytes(global_idxs, start_idx: int, end_idx: int) -> bytes:
+    """将全局下标数组切出 [start_idx, end_idx) 精确 1-bit 位图 (b'BMAP' + uint64 start + uint64 count + bitset)"""
+    count = max(0, end_idx - start_idx)
+    header = struct.pack("<4sQQ", b"BMAP", start_idx, count)
+    if count == 0:
+        return header
+    byte_len = (count + 7) // 8
+    if HAS_NUMPY and isinstance(global_idxs, np.ndarray):
+        sub = global_idxs[(global_idxs >= start_idx) & (global_idxs < end_idx)] - start_idx
+        u8 = np.zeros(byte_len, dtype=np.uint8)
+        if len(sub) > 0:
+            np.bitwise_or.at(u8, sub >> 3, np.uint8(1) << (sub & 7))
+        return header + u8.tobytes()
+
+    ba = bytearray(byte_len)
+    for g in global_idxs:
+        if start_idx <= g < end_idx:
+            rel = g - start_idx
+            ba[rel >> 3] |= (1 << (rel & 7))
+    return header + bytes(ba)
+
 
 def build_bloom_from_domains(domains_list) -> bytes:
     """将域名列表编码为 BLMF 二进制布隆过滤器 (16 bits/item, k=11, 误判率 < 0.05%)"""

@@ -834,3 +834,28 @@ class BloomFilter:
                 return False
         return True
 
+
+class ExactBitmapFilter:
+    """精确 1-bit 分片位图 (0误判率，每百万域名仅 ~125KB)"""
+
+    def __init__(self, start_idx: int, count: int, bitset: bytes):
+        self.start_idx = start_idx
+        self.count = count
+        self.bitset = memoryview(bitset)
+
+    @classmethod
+    def from_bytes(cls, raw: bytes):
+        if not raw or len(raw) < 20 or raw[:4] != b"BMAP":
+            return None
+        magic, start_idx, count = struct.unpack("<4sQQ", raw[:20])
+        expected = (count + 7) // 8
+        if len(raw) < 20 + expected:
+            return None
+        return cls(start_idx, count, raw[20:20 + expected])
+
+    def contains_idx(self, idx: int) -> bool:
+        rel = idx - self.start_idx
+        if rel < 0 or rel >= self.count:
+            return False
+        return bool((self.bitset[rel >> 3] >> (rel & 7)) & 1)
+

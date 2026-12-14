@@ -24,7 +24,7 @@ import signal
 import uuid
 
 # 客户端统一版本号 (每次 git commit 时由 .git/hooks/pre-commit 自动刷新为提交时刻的真实时间戳)
-AGENT_VERSION = "26.1214.1627"
+AGENT_VERSION = "26.1214.1635"
 
 # 引入核心扫描器引擎 (优先同目录 scanner.py，保证 agent 独立自包含)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -149,15 +149,6 @@ class ScanWorker:
         if self.filter_config and self.filter_config.get("enabled"):
             print(f"[*] 🎯 启动前置精选规则排查模式 (不符合规则域名本地微秒级跳过，仅送检精品)")
 
-        self.bloom = None
-        if self.task_info.get("skip_existing"):
-            print(f"[*] ⚡ 已开启【跳过本地已收录资产】，正在向 Hub 拉取布隆过滤器...")
-            self.bloom = self.hub.fetch_existing_bloom(self.mode)
-            if self.bloom:
-                print(f"[√] 布隆过滤器加载就绪 (内存仅 {len(self.bloom.bitset)/1048576:.2f} MB)，将自动跳过本地已有域名！")
-            else:
-                print(f"[!] 拉取布隆过滤器失败，将降级为全量正常扫描")
-
         if self.start_idx is not None and self.end_idx is not None:
             start_idx = self.start_idx
             end_idx = self.end_idx
@@ -171,6 +162,27 @@ class ScanWorker:
             self.start_idx = start_idx
             self.end_idx = end_idx
             self.total = end_idx - start_idx
+
+        self.bloom = None
+        self.exact_bitmap = None
+        if self.task_info.get("skip_existing"):
+            print(f"[*] ⚡ 已开启【跳过本地已收录资产】，正在向 Hub 拉取分片过滤器...")
+            if not is_template:
+                flt = self.hub.fetch_existing_bloom(
+                    self.mode, start_idx=start_idx, end_idx=end_idx,
+                    length=length, use_letters=use_letters, use_digits=use_digits,
+                    use_hyphen=use_hyphen, suffix=self.suffix
+                )
+            else:
+                flt = self.hub.fetch_existing_bloom(self.mode)
+            if isinstance(flt, scanner.ExactBitmapFilter):
+                self.exact_bitmap = flt
+                print(f"[√] 精确分片位图加载就绪 (仅 {len(flt.bitset)/1024:.1f} KB, 0误判)，将微秒级跳过本地已有域名！")
+            elif isinstance(flt, scanner.BloomFilter):
+                self.bloom = flt
+                print(f"[√] 布隆过滤器加载就绪 (内存 {len(flt.bitset)/1048576:.2f} MB)，将自动跳过本地已有域名！")
+            else:
+                print(f"[!] 拉取过滤器失败，将降级为全量正常扫描")
 
         # 断点存盘与重跑逻辑 (统一收纳在 checkpoints/ 子目录，避免污染根目录)
         if self.is_aid:
@@ -240,7 +252,7 @@ class ScanWorker:
 
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
-                for domain in generator:
+                for idx_offset, domain in enumerate(generator):
                     if self.stop_requested:
                         break
 
@@ -296,8 +308,8 @@ class ScanWorker:
                         last_dom = domain
                         continue
 
-                    # ⚡ 本地已收录资产前置跳过：命中有库布隆过滤器则直接跳过，省去 DNS/RDAP 查询
-                    if self.bloom and self.bloom.contains(domain):
+                    # ⚡ 本地已收录资产前置跳过：优先走 0 误判精确分片位图，模板模式走布隆过滤器
+                    if (self.exact_bitmap and self.exact_bitmap.contains_idx(start_idx + idx_offset)) or (self.bloom and self.bloom.contains(domain)):
                         self.checked_count += 1
                         submitted_count += 1
                         last_dom = domain
@@ -413,10 +425,22 @@ class HubClient:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def fetch_existing_bloom(self, mode: str, timeout=180):
+    def fetch_existing_bloom(self, mode: str, start_idx=None, end_idx=None, length=4, use_letters=True, use_digits=False, use_hyphen=False, suffix="com", timeout=180):
         import urllib.parse
         import zlib
-        url = f"{self.hub_url}/api/agent/existing_bloom?mode={urllib.parse.quote(mode or '')}&compress=1"
+        qs = {
+            "mode": mode or "",
+            "compress": "1"
+        }
+        if start_idx is not None and end_idx is not None:
+            qs["start_idx"] = str(start_idx)
+            qs["end_idx"] = str(end_idx)
+            qs["length"] = str(length)
+            qs["letters"] = "1" if use_letters else "0"
+            qs["digits"] = "1" if use_digits else "0"
+            qs["hyphen"] = "1" if use_hyphen else "0"
+            qs["suffix"] = suffix or "com"
+        url = f"{self.hub_url}/api/agent/existing_bloom?{urllib.parse.urlencode(qs)}"
         req = urllib.request.Request(
             url,
             headers={
@@ -428,11 +452,13 @@ class HubClient:
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read()
-                    if raw[:4] != b"BLMF":
+                    if raw[:4] not in (b"BMAP", b"BLMF"):
                         raw = zlib.decompress(raw)
+                    if raw[:4] == b"BMAP":
+                        return scanner.ExactBitmapFilter.from_bytes(raw)
                     return scanner.BloomFilter.from_bytes(raw)
             except Exception as e:
-                print(f"[!] 拉取布隆过滤器异常 (尝试 {attempt+1}/4): {e}")
+                print(f"[!] 拉取过滤器异常 (尝试 {attempt+1}/4): {e}")
                 time.sleep(3.0)
         return None
 

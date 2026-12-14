@@ -27,11 +27,13 @@ import threading
 import concurrent.futures
 
 try:
-    from mem_index import MemDomainIndex, HAS_NUMPY, build_bloom_from_domains
+    from mem_index import MemDomainIndex, HAS_NUMPY, build_bloom_from_domains, build_shard_bitmap_bytes, slug_to_domain_index
 except ImportError:
     MemDomainIndex = None
     HAS_NUMPY = False
     build_bloom_from_domains = None
+    build_shard_bitmap_bytes = None
+    slug_to_domain_index = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -1348,6 +1350,45 @@ start_mem_index_loader()
 
 _BLOOM_LOCK = threading.Lock()
 _BLOOM_CACHE = {}  # mode_key -> (mutation_ver, bytes_payload, item_count)
+_SHARD_IDX_CACHE = {}  # (mode, suffix, length, l, d, h) -> (mutation_ver, np_array)
+
+def get_shard_bitmap_bytes(target_mode: str, length: int, use_letters: bool, use_digits: bool, use_hyphen: bool, suffix: str, start_idx: int, end_idx: int):
+    """获取指定分片区间 [start_idx, end_idx) 的 100KB 级精确 1-bit 位图 (0误判)"""
+    if build_shard_bitmap_bytes is None:
+        return None
+    cache_key = (target_mode, suffix, length, use_letters, use_digits, use_hyphen)
+    with _STATS_LOCK:
+        cur_ver = _STATS_MUTATION_VER
+
+    with _BLOOM_LOCK:
+        cached = _SHARD_IDX_CACHE.get(cache_key)
+        if cached and cached[0] == cur_ver:
+            g_idxs = cached[1]
+        else:
+            g_idxs = None
+            if MEM_INDEX is not None and MEM_INDEX.ready:
+                res = MEM_INDEX.build_mode_index_array(target_mode, length, use_letters, use_digits, use_hyphen, suffix)
+                if res is not None:
+                    g_idxs, _ = res
+            if g_idxs is None and slug_to_domain_index is not None:
+                with get_db() as conn:
+                    cur = conn.cursor()
+                    cur.execute("SELECT domain FROM domains WHERE mode = ? AND status IN ('available', 'purchased');", (target_mode,))
+                    arr = []
+                    for r in cur.fetchall():
+                        dom = r[0]
+                        if suffix and not dom.endswith("." + suffix):
+                            continue
+                        idx = slug_to_domain_index(dom.split(".")[0], length, use_letters, use_digits, use_hyphen)
+                        if idx is not None:
+                            arr.append(idx)
+                    g_idxs = arr
+            if len(_SHARD_IDX_CACHE) >= 4:
+                _SHARD_IDX_CACHE.clear()
+            _SHARD_IDX_CACHE[cache_key] = (cur_ver, g_idxs)
+
+    payload = build_shard_bitmap_bytes(g_idxs, start_idx, end_idx)
+    return payload, len(g_idxs)
 
 def get_or_build_bloom_bytes(target_mode: str = ""):
     """获取或构建针对指定 mode 的本地已收录资产布隆过滤器 (带并发单飞与内存缓存)"""
@@ -2676,14 +2717,34 @@ class HubHandler(BaseHTTPRequestHandler):
             self.send_json({"code": 0, "data": BATCH_RECHECK_STATE})
             return
 
-        # 9. Agent 拉取本地已收录资产布隆过滤器 (用于扫描前快速跳过本地已有域名)
+        # 9. Agent 拉取本地已收录资产过滤器 (标准模式优先下发 100KB 精确分片位图 BMAP，模板模式降级为 BLMF 布隆)
         if path == "/api/agent/existing_bloom":
             if not self.verify_agent_token():
                 self.send_json({"code": 401, "msg": "Unauthorized: 无效或缺失 Token"}, 401)
                 return
             t_mode = params.get("mode", [""])[0].strip()
             use_zlib = params.get("compress", ["0"])[0] == "1"
-            payload, cnt = get_or_build_bloom_bytes(t_mode)
+            s_idx_raw = params.get("start_idx", [""])[0].strip()
+            e_idx_raw = params.get("end_idx", [""])[0].strip()
+
+            payload = None
+            cnt = 0
+            if s_idx_raw.isdigit() and e_idx_raw.isdigit() and t_mode and not t_mode.startswith("tpl_"):
+                s_idx = int(s_idx_raw)
+                e_idx = int(e_idx_raw)
+                if 0 < e_idx - s_idx <= 100_000_000:
+                    t_len = int(params.get("length", ["4"])[0] or 4)
+                    t_let = params.get("letters", ["1"])[0] == "1"
+                    t_dig = params.get("digits", ["0"])[0] == "1"
+                    t_hyp = params.get("hyphen", ["0"])[0] == "1"
+                    t_suf = params.get("suffix", ["com"])[0].strip().lower() or "com"
+                    bmap_res = get_shard_bitmap_bytes(t_mode, t_len, t_let, t_dig, t_hyp, t_suf, s_idx, e_idx)
+                    if bmap_res is not None:
+                        payload, cnt = bmap_res
+
+            if payload is None:
+                payload, cnt = get_or_build_bloom_bytes(t_mode)
+
             if use_zlib and payload:
                 import zlib
                 payload = zlib.compress(payload, level=1)
@@ -3400,7 +3461,10 @@ class HubHandler(BaseHTTPRequestHandler):
                 conn.commit()
 
             if skip_existing:
-                threading.Thread(target=get_or_build_bloom_bytes, args=(mode,), daemon=True).start()
+                if is_template_mode:
+                    threading.Thread(target=get_or_build_bloom_bytes, args=(mode,), daemon=True).start()
+                else:
+                    threading.Thread(target=get_shard_bitmap_bytes, args=(mode, length, use_letters, use_digits, use_hyphen, suffix, 0, 0), daemon=True).start()
 
             self.send_json({
                 "code": 0,
@@ -3441,9 +3505,6 @@ class HubHandler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE tasks SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE status = 'running';")
                     conn.execute("UPDATE task_assignments SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE status = 'running';")
                 conn.commit()
-
-            if skip_existing:
-                threading.Thread(target=get_or_build_bloom_bytes, args=(mode,), daemon=True).start()
 
             self.send_json({"code": 0, "msg": "任务停止指令已广播给所有 Agent"})
             return
