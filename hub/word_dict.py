@@ -585,6 +585,49 @@ def _load_english_words() -> frozenset:
 
 ENGLISH_WORDS = _load_english_words()
 
+# 严格精选双词根切分词表：仅保留高商业/科技/品牌价值的 2~3 位词根 + 4位及以上词根，剔除冷门缩写/感叹词
+COMBO_ROOTS = frozenset({
+    # 2-letter high-value commercial/tech/brand roots
+    "ai", "bi", "db", "dc", "do", "dr", "ed", "ex", "ez", "fx",
+    "go", "hd", "hi", "hr", "id", "im", "in", "io", "ip", "iq",
+    "is", "it", "js", "ml", "my", "no", "ok", "on", "op", "os",
+    "pc", "pm", "pr", "qa", "qr", "re", "rx", "tv", "ui", "uk",
+    "up", "us", "ux", "vc", "vr", "we", "xr", "zk",
+    # 3-letter high-value commercial/tech/brand words
+    "ace", "act", "add", "ads", "age", "aid", "aim", "air", "all",
+    "amp", "api", "app", "arc", "arm", "art", "ask", "atm", "bar",
+    "bay", "bet", "bid", "big", "bio", "bit", "biz", "bot", "box",
+    "boy", "bug", "bus", "buy", "cad", "cam", "can", "cap", "car",
+    "cat", "ceo", "cfo", "cli", "cms", "com", "cpu", "crm", "css",
+    "cup", "cut", "dao", "day", "def", "dev", "dex", "dig", "dna",
+    "doc", "dog", "dom", "dot", "duo", "eco", "edu", "ego", "end",
+    "env", "era", "erp", "eth", "eve", "eye", "fab", "fan", "far",
+    "fax", "fed", "fee", "fin", "fit", "fix", "fly", "fox", "fun",
+    "gap", "gas", "gem", "gen", "get", "gig", "git", "god", "gov",
+    "gpu", "gun", "guy", "gym", "hat", "hex", "hey", "hit", "hot",
+    "hub", "hue", "ice", "ide", "ids", "inc", "ink", "inn", "ion",
+    "iot", "iso", "ivy", "jam", "jet", "job", "joy", "key", "kid",
+    "kit", "kyc", "lab", "law", "led", "lex", "lib", "llm", "log",
+    "lot", "low", "lux", "mac", "mag", "man", "map", "max", "may",
+    "med", "men", "met", "mic", "mid", "mix", "mob", "mod", "mom",
+    "mon", "nav", "net", "new", "nft", "nil", "now", "oak", "odd",
+    "off", "ohm", "oil", "old", "one", "ops", "opt", "orb", "org",
+    "orm", "our", "out", "owl", "own", "pad", "pal", "pan", "par",
+    "pay", "pen", "per", "pet", "phi", "pic", "pie", "pin", "pix",
+    "pod", "pop", "pot", "pow", "pro", "pub", "put", "rad", "ram",
+    "raw", "ray", "red", "ref", "reg", "rem", "rep", "res", "rev",
+    "rip", "rom", "row", "run", "say", "sdk", "sea", "sec", "see",
+    "seo", "set", "she", "sin", "sir", "sit", "six", "ski", "sky",
+    "sol", "son", "spa", "spy", "sql", "src", "ssh", "ssl", "sub",
+    "sum", "sun", "sup", "sys", "tab", "tag", "tap", "tax", "tea",
+    "tec", "tel", "ten", "the", "tip", "top", "toy", "try", "two",
+    "ufo", "usa", "usb", "usd", "use", "van", "vet", "via", "vid",
+    "vim", "vip", "vow", "vpn", "vps", "war", "way", "web", "who",
+    "why", "win", "wit", "won", "woo", "wow", "www", "xml", "xyz",
+    "yea", "yen", "yes", "yet", "you", "yum", "zap", "zen", "zig",
+    "zip", "zoo",
+}) | frozenset(w for w in GOLDEN_ROOTS if len(w) >= 4)
+
 
 def classify_slug_semantics(slug: str) -> int:
     """对纯字母域名主体进行语义分类，返回 SEMANTIC_* 位掩码 (O(1) 级别)"""
@@ -594,11 +637,11 @@ def classify_slug_semantics(slug: str) -> int:
     slen = len(s)
     sem = 0
 
-    if (slen >= 4 and s in ENGLISH_WORDS) or (slen == 3 and s in GOLDEN_ROOTS):
+    if (slen >= 4 and s in ENGLISH_WORDS) or (slen == 3 and s in COMBO_ROOTS):
         sem |= SEMANTIC_WORD
 
     if slen >= 4:
-        roots = GOLDEN_ROOTS
+        roots = COMBO_ROOTS
         for k in range(2, slen - 1):
             if s[:k] in roots and s[k:] in roots:
                 sem |= SEMANTIC_COMBO
@@ -606,7 +649,7 @@ def classify_slug_semantics(slug: str) -> int:
 
     if slen >= 5 and s[-1] in ("x", "s"):
         stem = s[:-1]
-        if stem in GOLDEN_ROOTS or stem in ENGLISH_WORDS:
+        if stem in COMBO_ROOTS or stem in ENGLISH_WORDS:
             sem |= SEMANTIC_VARIANT
 
     return sem
