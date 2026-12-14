@@ -860,6 +860,21 @@ def init_db_and_token():
             );
             """)
 
+            # 6. 临期捡漏池表 (记录扫描顺手捕获的 pendingDelete / redemptionPeriod 域名)
+            conn.execute("""
+            CREATE TABLE IF NOT EXISTS expiring_domains (
+                domain TEXT PRIMARY KEY,
+                mode TEXT,
+                node_id TEXT,
+                epp_status TEXT,
+                expires_at TEXT,
+                last_checked TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_expiring_status_updated ON expiring_domains(epp_status, updated_at DESC);")
+
             # 极速复合索引：直击高频列表与分页查询，彻底消除百万级全表排序
             conn.execute("CREATE INDEX IF NOT EXISTS idx_domains_status_created ON domains(status, created_at DESC);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_domains_starred_created ON domains(is_starred, created_at DESC);")
@@ -1788,6 +1803,246 @@ def start_batch_recheck(mode="all", nodes=None):
     threading.Thread(target=_worker, daemon=True).start()
     return True, f"已启动对 {len(target_domains)} 个存量域名的权威复验"
 
+# ----------------- 临期捡漏池与飞书群机器人通知 -----------------
+
+EXPIRING_LOCK = threading.Lock()
+EXPIRING_RECHECK_STATE = {
+    "is_running": False,
+    "total": 0,
+    "checked": 0,
+    "released_count": 0,
+    "last_run_at": None,
+    "last_msg": ""
+}
+
+def get_feishu_config():
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT key, value FROM system_config WHERE key IN ('feishu_webhook', 'feishu_enabled');")
+        rows = {r["key"]: r["value"] for r in cur.fetchall()}
+    webhook = (rows.get("feishu_webhook") or os.environ.get("FEISHU_WEBHOOK") or "").strip()
+    enabled = rows.get("feishu_enabled", "1") == "1"
+    return webhook, enabled
+
+def save_feishu_config(webhook: str = None, enabled: bool = None):
+    with DB_LOCK:
+        with get_db() as conn:
+            if webhook is not None:
+                conn.execute("""
+                INSERT INTO system_config (key, value, updated_at) VALUES ('feishu_webhook', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP;
+                """, (webhook.strip(),))
+            if enabled is not None:
+                conn.execute("""
+                INSERT INTO system_config (key, value, updated_at) VALUES ('feishu_enabled', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP;
+                """, ("1" if enabled else "0",))
+            conn.commit()
+
+def send_feishu_card(title: str, md_content: str, template_color: str = "blue", force_webhook: str = None):
+    webhook, enabled = get_feishu_config()
+    target_hook = (force_webhook or webhook or "").strip()
+    if not target_hook:
+        return False, "未配置飞书 Webhook"
+    if force_webhook is None and not enabled:
+        return False, "飞书通知已关闭"
+    payload = {
+        "msg_type": "interactive",
+        "card": {
+            "header": {
+                "title": {"tag": "plain_text", "content": title},
+                "template": template_color
+            },
+            "elements": [
+                {"tag": "markdown", "content": md_content}
+            ]
+        }
+    }
+    try:
+        req = urllib.request.Request(
+            target_hook,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8"}
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            if res.get("code", 0) == 0 or res.get("StatusCode", 0) == 0:
+                return True, "发送成功"
+            return False, f"飞书返回异常: {res}"
+    except Exception as e:
+        sys.stderr.write(f"[{get_beijing_time_str()}] [Feishu] 推送失败: {e}\n")
+        return False, str(e)
+
+def run_expiring_recheck(force_all: bool = False, trigger: str = "auto"):
+    """复验临期捡漏池中的 pendingDelete / redemptionPeriod 域名，发现释放则入库并推飞书"""
+    with EXPIRING_LOCK:
+        if EXPIRING_RECHECK_STATE["is_running"]:
+            return False, "临期捡漏复验正在运行中"
+        EXPIRING_RECHECK_STATE["is_running"] = True
+
+    def _worker():
+        try:
+            with get_db() as conn:
+                cur = conn.cursor()
+                if force_all:
+                    cur.execute("""
+                    SELECT domain, mode, epp_status, expires_at FROM expiring_domains
+                    WHERE epp_status IN ('pendingDelete', 'redemptionPeriod')
+                    ORDER BY CASE epp_status WHEN 'pendingDelete' THEN 0 ELSE 1 END, updated_at DESC
+                    LIMIT 3000;
+                    """)
+                else:
+                    cur.execute("""
+                    SELECT domain, mode, epp_status, expires_at FROM expiring_domains
+                    WHERE (epp_status = 'pendingDelete')
+                       OR (epp_status = 'redemptionPeriod' AND (last_checked IS NULL OR last_checked <= datetime('now', '-20 hours')))
+                    ORDER BY CASE epp_status WHEN 'pendingDelete' THEN 0 ELSE 1 END, updated_at DESC
+                    LIMIT 2000;
+                    """)
+                targets = [dict(r) for r in cur.fetchall()]
+
+            EXPIRING_RECHECK_STATE.update({
+                "total": len(targets),
+                "checked": 0,
+                "released_count": 0,
+                "last_run_at": get_beijing_time_str(),
+                "last_msg": f"正在复验 {len(targets)} 个临期域名..."
+            })
+
+            if not targets:
+                EXPIRING_RECHECK_STATE["last_msg"] = "暂无待复验的临期域名"
+                return
+
+            newly_released = []
+            promoted_pd = []
+            renewed_drop = []
+
+            for item in targets:
+                dom = item["domain"]
+                old_status = item["epp_status"]
+                try:
+                    info = inspect_domain_rdap(dom)
+                    is_avail = bool(info.get("available"))
+                    rdap = info.get("rdap") or {}
+                    statuses = [str(s).lower().replace(" ", "") for s in (rdap.get("statuses") or [])]
+                    exp_at = rdap.get("expires_at") or item.get("expires_at") or ""
+
+                    if is_avail:
+                        newly_released.append((dom, item.get("mode") or derive_domain_mode(dom), old_status))
+                        EXPIRING_RECHECK_STATE["released_count"] += 1
+                    elif "pendingdelete" in statuses:
+                        if old_status != "pendingDelete":
+                            promoted_pd.append(dom)
+                        with DB_LOCK:
+                            with get_db() as conn:
+                                conn.execute("""
+                                UPDATE expiring_domains SET epp_status = 'pendingDelete', expires_at = COALESCE(NULLIF(?, ''), expires_at),
+                                last_checked = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE domain = ?;
+                                """, (exp_at, dom))
+                                conn.commit()
+                    elif "redemptionperiod" in statuses:
+                        with DB_LOCK:
+                            with get_db() as conn:
+                                conn.execute("""
+                                UPDATE expiring_domains SET epp_status = 'redemptionPeriod', expires_at = COALESCE(NULLIF(?, ''), expires_at),
+                                last_checked = CURRENT_TIMESTAMP WHERE domain = ?;
+                                """, (exp_at, dom))
+                                conn.commit()
+                    else:
+                        # 已续费或不再处于待删/赎回期
+                        renewed_drop.append(dom)
+                except Exception:
+                    pass
+                EXPIRING_RECHECK_STATE["checked"] += 1
+                time.sleep(0.08)
+
+            # 将已释放可注册的域名自动入库并标星
+            if newly_released:
+                with DB_LOCK:
+                    with get_db() as conn:
+                        for dom, d_mode, old_st in newly_released:
+                            feats = analyze_domain_features(dom)
+                            reason_str = f"⏳ 捡漏释放 (原{old_st})"
+                            conn.execute("""
+                            INSERT INTO domains (
+                                domain, mode, node_id, status, is_starred, reason,
+                                max_repeat, max_seq, max_seq_asc, max_seq_desc,
+                                is_palindrome, patterns, is_pronounceable, has_vowel, is_clean,
+                                created_at, updated_at
+                            ) VALUES (?, ?, 'expiring-radar', 'available', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                            ON CONFLICT(domain) DO UPDATE SET
+                                status = 'available', is_starred = 1, reason = excluded.reason, updated_at = CURRENT_TIMESTAMP;
+                            """, (
+                                dom, d_mode, reason_str,
+                                feats["max_repeat"], feats["max_seq"], feats["max_seq_asc"], feats["max_seq_desc"],
+                                feats["is_palindrome"], feats["patterns"], feats["is_pronounceable"], feats["has_vowel"], feats["is_clean"]
+                            ))
+                            conn.execute("UPDATE expiring_domains SET epp_status = 'released', last_checked = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE domain = ?;", (dom,))
+                            if MEM_INDEX is not None and MEM_INDEX.ready:
+                                MEM_INDEX.upsert_domain(dom, d_mode, "available", 1, feats)
+                        conn.commit()
+                mark_stats_dirty()
+
+            if renewed_drop:
+                with DB_LOCK:
+                    with get_db() as conn:
+                        ph = ",".join("?" for _ in renewed_drop)
+                        conn.execute(f"DELETE FROM expiring_domains WHERE domain IN ({ph});", renewed_drop)
+                        conn.commit()
+
+            # 统计剩余池规模并按需发送飞书通知
+            with get_db() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT COUNT(*) FROM expiring_domains WHERE epp_status = 'pendingDelete';")
+                pd_cnt = cur.fetchone()[0]
+                cur.execute("SELECT COUNT(*) FROM expiring_domains WHERE epp_status = 'redemptionPeriod';")
+                rp_cnt = cur.fetchone()[0]
+
+            if newly_released:
+                dom_lines = "\n".join(f"- **{d}** (`{m}` · 原 {st})" for d, m, st in newly_released[:30])
+                more_tip = f"\n> 另有 {len(newly_released) - 30} 个已自动入库并标星，请在控制台查看。" if len(newly_released) > 30 else ""
+                send_feishu_card(
+                    f"🎯 域名捡漏成功！共 {len(newly_released)} 个已释放可注册",
+                    f"以下临期域名刚刚掉落为 **404 可注册**（已自动收入资产库并标星 ⭐）：\n\n{dom_lines}{more_tip}\n\n当前捡漏池剩余：待删 `{pd_cnt}` 个 / 赎回 `{rp_cnt}` 个",
+                    template_color="green"
+                )
+            elif trigger == "auto" and (promoted_pd or pd_cnt > 0):
+                pd_preview = ""
+                if promoted_pd:
+                    pd_preview = "\n**🆕 新进入 5 天待删期**：\n" + "\n".join(f"- `{d}`" for d in promoted_pd[:15])
+                send_feishu_card(
+                    f"⏳ 域名捡漏每日巡检日报",
+                    f"本次共复验 `{len(targets)}` 个临期域名：\n- 🔥 待删除 (`pendingDelete`, 5天内掉落)：**{pd_cnt}** 个\n- ⏳ 赎回期 (`redemptionPeriod`)：**{rp_cnt}** 个{pd_preview}",
+                    template_color="wathet"
+                )
+
+            EXPIRING_RECHECK_STATE["last_msg"] = f"复验完成：检查 {len(targets)} 个，释放 {len(newly_released)} 个，转待删 {len(promoted_pd)} 个"
+        except Exception as e:
+            EXPIRING_RECHECK_STATE["last_msg"] = f"复验异常: {e}"
+        finally:
+            EXPIRING_RECHECK_STATE["is_running"] = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True, "已启动临期捡漏池复验"
+
+def start_expiring_watcher_worker():
+    """后台每日定时巡检捡漏池 (北京时间每天 09:05 与 21:05 自动执行一轮)"""
+    def _loop():
+        last_slot = ""
+        while True:
+            time.sleep(60)
+            try:
+                bj_now = datetime.now(timezone(timedelta(hours=8)))
+                slot = f"{bj_now.strftime('%Y-%m-%d')}_{bj_now.hour}"
+                if bj_now.hour in (9, 21) and bj_now.minute >= 5 and slot != last_slot:
+                    last_slot = slot
+                    run_expiring_recheck(force_all=False, trigger="auto")
+            except Exception:
+                pass
+    threading.Thread(target=_loop, daemon=True).start()
+
+start_expiring_watcher_worker()
+
 def build_domain_filters(params):
     mode = params.get("mode", [""])[0]
     status = params.get("status", ["available"])[0]
@@ -2068,6 +2323,7 @@ class HubHandler(BaseHTTPRequestHandler):
                 "/api/nodes",
                 "/api/tasks",
                 "/api/domain/batch_recheck/status",
+                "/api/expiring/list",
                 "/api/domains",
                 "/favicon.ico",
             )
@@ -2433,6 +2689,67 @@ class HubHandler(BaseHTTPRequestHandler):
             self.send_header("X-Bloom-Count", str(cnt))
             self.end_headers()
             self.wfile.write(payload)
+            return
+
+        # 10. 临期捡漏池列表 API
+        if path == "/api/expiring/list":
+            epp_filter = params.get("epp_status", ["all"])[0].strip()
+            page = max(1, int(params.get("page", ["1"])[0]))
+            limit = min(200, max(10, int(params.get("limit", ["50"])[0])))
+            offset = (page - 1) * limit
+            with get_db() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT epp_status, COUNT(*) as cnt FROM expiring_domains GROUP BY epp_status;")
+                counts = {r["epp_status"]: r["cnt"] for r in cur.fetchall()}
+                where_sql = ""
+                bind = []
+                if epp_filter and epp_filter != "all":
+                    where_sql = "WHERE epp_status = ?"
+                    bind.append(epp_filter)
+                cur.execute(f"SELECT COUNT(*) FROM expiring_domains {where_sql};", bind)
+                total = cur.fetchone()[0]
+                cur.execute(f"""
+                SELECT domain, mode, node_id, epp_status, expires_at,
+                       datetime(last_checked, '+8 hours') as last_checked,
+                       datetime(created_at, '+8 hours') as created_at
+                FROM expiring_domains
+                {where_sql}
+                ORDER BY CASE epp_status WHEN 'released' THEN 0 WHEN 'pendingDelete' THEN 1 ELSE 2 END, updated_at DESC
+                LIMIT ? OFFSET ?;
+                """, bind + [limit, offset])
+                items = [dict(r) for r in cur.fetchall()]
+            self.send_json({
+                "code": 0,
+                "data": {
+                    "list": items,
+                    "total": total,
+                    "page": page,
+                    "limit": limit,
+                    "counts": {
+                        "pendingDelete": counts.get("pendingDelete", 0),
+                        "redemptionPeriod": counts.get("redemptionPeriod", 0),
+                        "released": counts.get("released", 0),
+                        "total": sum(counts.values())
+                    },
+                    "recheck_state": EXPIRING_RECHECK_STATE
+                }
+            })
+            return
+
+        # 11. 获取飞书通知配置 API (脱敏返回 Webhook)
+        if path == "/api/settings/feishu":
+            webhook, enabled = get_feishu_config()
+            masked = ""
+            if webhook:
+                masked = (webhook[:45] + "..." + webhook[-6:]) if len(webhook) > 55 else webhook
+            self.send_json({
+                "code": 0,
+                "data": {
+                    "configured": bool(webhook),
+                    "masked_webhook": masked,
+                    "enabled": enabled
+                }
+            })
             return
 
         self.send_error(404, "Endpoint Not Found")
@@ -2907,6 +3224,36 @@ class HubHandler(BaseHTTPRequestHandler):
                     sys.stderr.write(f"[{get_beijing_time_str()}] [🎯 资产入库] 节点 【{node_id}】 成功上报可用域名: {dom_summary}\n")
 
                 self.send_json({"code": 0, "msg": f"成功保存 {added} 个域名"})
+                return
+
+            # 3.1 上报顺手捕获的临期捡漏域名 (pendingDelete / redemptionPeriod)
+            if path == "/api/agent/report_expiring":
+                data = self.read_json_body()
+                items = data.get("domains") or []
+                node_id = data.get("node_id", "unknown")
+                saved = 0
+                with DB_LOCK:
+                    with get_db() as conn:
+                        for item in items:
+                            dom = str(item.get("domain", "")).strip().lower()
+                            epp = str(item.get("epp_status", "")).strip()
+                            exp_at = str(item.get("expires_at", "")).strip()
+                            d_mode = str(item.get("mode", "")).strip() or derive_domain_mode(dom)
+                            if not dom or epp not in ("pendingDelete", "redemptionPeriod"):
+                                continue
+                            conn.execute("""
+                            INSERT INTO expiring_domains (domain, mode, node_id, epp_status, expires_at, last_checked, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                            ON CONFLICT(domain) DO UPDATE SET
+                                epp_status = excluded.epp_status,
+                                expires_at = COALESCE(NULLIF(excluded.expires_at, ''), expiring_domains.expires_at),
+                                node_id = excluded.node_id,
+                                last_checked = CURRENT_TIMESTAMP,
+                                updated_at = CURRENT_TIMESTAMP;
+                            """, (dom, d_mode, node_id, epp, exp_at))
+                            saved += 1
+                        conn.commit()
+                self.send_json({"code": 0, "msg": f"已收录 {saved} 个临期域名"})
                 return
 
         # -------------------------------------------------------------
@@ -3453,6 +3800,53 @@ class HubHandler(BaseHTTPRequestHandler):
                 "deleted_count": del_count,
                 "domains": domains_to_del
             })
+            return
+
+        # 8.1 立即复验临期捡漏池
+        if path == "/api/expiring/recheck_now":
+            ok, msg = run_expiring_recheck(force_all=True, trigger="manual")
+            self.send_json({"code": 0 if ok else 1, "msg": msg, "state": EXPIRING_RECHECK_STATE})
+            return
+
+        # 8.2 删除临期捡漏池记录
+        if path == "/api/expiring/delete":
+            data = self.read_json_body()
+            doms = data.get("domains") or ([data["domain"]] if data.get("domain") else [])
+            doms = [str(d).strip().lower() for d in doms if str(d).strip()][:500]
+            if not doms:
+                self.send_json({"code": 1, "msg": "未指定要删除的域名"}, 400)
+                return
+            with DB_LOCK:
+                with get_db() as conn:
+                    ph = ",".join("?" for _ in doms)
+                    cur = conn.cursor()
+                    cur.execute(f"DELETE FROM expiring_domains WHERE domain IN ({ph});", doms)
+                    cnt = cur.rowcount
+                    conn.commit()
+            self.send_json({"code": 0, "msg": f"已清理 {cnt} 条捡漏记录"})
+            return
+
+        # 8.3 更新或测试飞书群机器人通知
+        if path == "/api/settings/feishu":
+            data = self.read_json_body()
+            action = data.get("action", "save")
+            webhook_input = data.get("webhook")
+            enabled_input = data.get("enabled")
+            if action == "test":
+                test_hook = webhook_input.strip() if isinstance(webhook_input, str) and webhook_input.strip() else None
+                ok, msg = send_feishu_card(
+                    "🔔 Domain Swarm 飞书捡漏通知测试",
+                    f"测试成功！当 **临期捡漏池** 中的域名掉落为 **404 可注册** 时，或每日定时巡检发现待删好米时，将自动推送至此群。\n\n发送时间：`{get_beijing_time_str()}`",
+                    template_color="blue",
+                    force_webhook=test_hook
+                )
+                self.send_json({"code": 0 if ok else 1, "msg": msg})
+                return
+            save_feishu_config(
+                webhook=(webhook_input if isinstance(webhook_input, str) and webhook_input.strip() else None),
+                enabled=(bool(enabled_input) if enabled_input is not None else None)
+            )
+            self.send_json({"code": 0, "msg": "飞书通知配置已保存"})
             return
 
         self.send_error(404, "Endpoint Not Found")

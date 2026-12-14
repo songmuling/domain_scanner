@@ -24,7 +24,7 @@ import signal
 import uuid
 
 # 客户端统一版本号 (每次 git commit 时由 .git/hooks/pre-commit 自动刷新为提交时刻的真实时间戳)
-AGENT_VERSION = "26.1214.1600"
+AGENT_VERSION = "26.1214.1615"
 
 # 引入核心扫描器引擎 (优先同目录 scanner.py，保证 agent 独立自包含)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -267,12 +267,14 @@ class ScanWorker:
                                 if done:
                                     in_flight.difference_update(done)
                                     for f in done:
-                                        dom, is_free, reason = f.result()
+                                        dom, is_free, reason, exp_info = f.result()
                                         self.checked_count += 1
                                         if is_free:
                                             self.found_count += 1
                                             print(f"\n[√ 发现可用] {dom} -> {reason}")
                                             self.hub.report_domain(dom, self.mode, reason)
+                                        elif exp_info:
+                                            self.hub.report_expiring(dom, self.mode, exp_info)
 
                             now = time.time()
                             delta_t = now - self._last_time
@@ -311,7 +313,7 @@ class ScanWorker:
                                 last_ckpt_save = now
                         continue
 
-                    fut = executor.submit(scanner.check_single_domain, domain)
+                    fut = executor.submit(scanner.check_single_domain_ext, domain)
                     in_flight.add(fut)
                     submitted_count += 1
 
@@ -321,12 +323,14 @@ class ScanWorker:
                             in_flight, return_when=concurrent.futures.FIRST_COMPLETED
                         )
                         for f in done:
-                            dom, is_free, reason = f.result()
+                            dom, is_free, reason, exp_info = f.result()
                             self.checked_count += 1
                             if is_free:
                                 self.found_count += 1
                                 print(f"\n[√ 发现可用] {dom} -> {reason}")
                                 self.hub.report_domain(dom, self.mode, reason)
+                            elif exp_info:
+                                self.hub.report_expiring(dom, self.mode, exp_info)
                             last_dom = dom
 
                         now = time.time()
@@ -347,12 +351,14 @@ class ScanWorker:
                         in_flight, return_when=concurrent.futures.FIRST_COMPLETED
                     )
                     for f in done:
-                        dom, is_free, reason = f.result()
+                        dom, is_free, reason, exp_info = f.result()
                         self.checked_count += 1
                         if is_free:
                             self.found_count += 1
                             print(f"\n[√ 发现可用] {dom} -> {reason}")
                             self.hub.report_domain(dom, self.mode, reason)
+                        elif exp_info:
+                            self.hub.report_expiring(dom, self.mode, exp_info)
                         last_dom = dom
 
                 if last_dom:
@@ -385,9 +391,12 @@ class HubClient:
         self.node_id = node_id
         self.agent_uuid = agent_uuid
         self._report_queue = queue.Queue()
+        self._expiring_queue = queue.Queue()
         self._stop_event = threading.Event()
         self._reporter_thread = threading.Thread(target=self._report_worker, daemon=True)
         self._reporter_thread.start()
+        self._expiring_thread = threading.Thread(target=self._expiring_worker, daemon=True)
+        self._expiring_thread.start()
 
     def _post(self, path, payload, timeout=4):
         url = f"{self.hub_url}{path}"
@@ -505,6 +514,40 @@ class HubClient:
             "reason": reason
         }
         self._report_queue.put(item)
+
+    def report_expiring(self, domain, mode, exp_info):
+        """将 RDAP 顺手捕获的 pendingDelete / redemptionPeriod 临期域名异步上报给 Hub"""
+        if not exp_info:
+            return
+        self._expiring_queue.put({
+            "domain": domain,
+            "mode": mode,
+            "epp_status": exp_info.get("epp_status", ""),
+            "expires_at": exp_info.get("expires_at", "")
+        })
+
+    def _expiring_worker(self):
+        """后台批量上报临期捡漏域名，静默容错不阻塞主扫描"""
+        while not self._stop_event.is_set():
+            batch = []
+            try:
+                first_item = self._expiring_queue.get(timeout=2.0)
+                batch.append(first_item)
+                while len(batch) < 100:
+                    try:
+                        batch.append(self._expiring_queue.get_nowait())
+                    except queue.Empty:
+                        break
+            except queue.Empty:
+                continue
+            if not batch:
+                continue
+            try:
+                self._post("/api/agent/report_expiring", {"domains": batch, "node_id": self.node_id}, timeout=5)
+            except Exception:
+                pass
+            for _ in batch:
+                self._expiring_queue.task_done()
 
     def _report_worker(self):
         """后台高可靠批量上报与故障重试线程"""

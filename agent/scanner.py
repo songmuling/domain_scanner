@@ -457,8 +457,32 @@ def dns_has_record(domain):
     except Exception:
         return False
 
-def check_rdap_availability(domain):
-    """步骤 2: Verisign 官方权威 RDAP 终验"""
+def parse_rdap_expiring_info(raw_bytes):
+    """从 Verisign RDAP 200 JSON 中顺手提取 pendingDelete / redemptionPeriod 临期状态"""
+    if not raw_bytes:
+        return None
+    try:
+        data = json.loads(raw_bytes.decode("utf-8", "ignore"))
+        statuses = [str(s).lower().replace(" ", "") for s in (data.get("status") or [])]
+        epp_status = None
+        if "pendingdelete" in statuses:
+            epp_status = "pendingDelete"
+        elif "redemptionperiod" in statuses:
+            epp_status = "redemptionPeriod"
+        if not epp_status:
+            return None
+
+        expires_at = ""
+        for ev in (data.get("events") or []):
+            if str(ev.get("eventAction", "")).lower() == "expiration":
+                expires_at = str(ev.get("eventDate", ""))[:19].replace("T", " ")
+                break
+        return {"epp_status": epp_status, "expires_at": expires_at}
+    except Exception:
+        return None
+
+def check_rdap_detail(domain):
+    """步骤 2: Verisign 官方权威 RDAP 终验 (返回 (is_available, expiring_info))"""
     if not _fast_path_initialized:
         try:
             init_rdap_fast_path()
@@ -480,34 +504,44 @@ def check_rdap_availability(domain):
         try:
             with urllib.request.urlopen(req, timeout=3.5, context=ssl_context) as resp:
                 if resp.status == 200:
-                    return False
+                    raw = resp.read()
+                    return False, parse_rdap_expiring_info(raw)
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                return True
+                return True, None
             elif e.code == 429:
                 time.sleep(2 * (attempt + 1))
                 continue
             else:
-                return False
+                return False, None
         except Exception:
             time.sleep(0.5)
             continue
 
-    return False
+    return False, None
 
-def check_single_domain(domain):
+def check_rdap_availability(domain):
+    """步骤 2: Verisign 官方权威 RDAP 终验"""
+    is_avail, _ = check_rdap_detail(domain)
+    return is_avail
+
+def check_single_domain_ext(domain):
     prefix = domain.split(".")[0].lower()
     if prefix in ICANN_RESERVED_PREFIXES:
-        return domain, False, "ICANN 官方政策保留字 (禁止注册)"
+        return domain, False, "ICANN 官方政策保留字 (禁止注册)", None
 
     if dns_has_record(domain):
-        return domain, False, "DNS解析已存在"
+        return domain, False, "DNS解析已存在", None
 
-    is_available = check_rdap_availability(domain)
+    is_available, exp_info = check_rdap_detail(domain)
     if is_available:
-        return domain, True, "RDAP 权威确认 404 未注册"
+        return domain, True, "RDAP 权威确认 404 未注册", None
     else:
-        return domain, False, "RDAP 确认已占用"
+        return domain, False, "RDAP 确认已占用", exp_info
+
+def check_single_domain(domain):
+    dom, is_free, reason, _ = check_single_domain_ext(domain)
+    return dom, is_free, reason
 
 # ----------------- 进度断点存盘 -----------------
 

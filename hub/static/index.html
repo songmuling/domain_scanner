@@ -607,6 +607,20 @@
           class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium rounded-lg border border-slate-700 transition flex items-center gap-1.5">
           🚀 新建任务
         </button>
+        <button @click="openExpiringModal"
+          class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium rounded-lg border border-slate-700 transition flex items-center gap-1.5">
+          <span>⏳ 捡漏池</span>
+          <span v-if="expiringCounts.total > 0"
+            class="px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold"
+            :class="expiringCounts.released > 0 ? 'bg-emerald-600/40 text-emerald-300' : 'bg-amber-600/40 text-amber-300'">
+            {{ expiringCounts.total }}
+          </span>
+        </button>
+        <button @click="openFeishuModal"
+          class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium rounded-lg border border-slate-700 transition flex items-center gap-1.5"
+          title="配置飞书群机器人捡漏通知">
+          🔔 飞书通知
+        </button>
         <button @click="openTokenModal = true"
           class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium rounded-lg border border-slate-700 transition flex items-center gap-1.5">
           🤖 接入 Agent
@@ -2071,6 +2085,115 @@
       </div>
     </div>
 
+    <!-- 模态框 5：⏳ 临期捡漏池 (pendingDelete / redemptionPeriod / 已释放) -->
+    <div v-if="showExpiringModal"
+      class="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-3xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
+        <div class="flex items-center justify-between border-b border-slate-800 p-4 shrink-0">
+          <div class="flex items-center gap-2">
+            <span class="text-lg">⏳</span>
+            <div>
+              <h3 class="text-sm font-bold text-white">临期捡漏池 (Verisign RDAP 顺手捕获)</h3>
+              <p class="text-[11px] text-slate-400">每天北京时间 09:05 & 21:05 自动复验；释放成 404 后自动入库标星并推送飞书</p>
+            </div>
+          </div>
+          <button @click="showExpiringModal = false" class="text-slate-400 hover:text-white hover:bg-slate-800 px-2.5 py-1 rounded-lg transition text-sm">✕</button>
+        </div>
+
+        <div class="p-3 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2 bg-slate-950/50 text-xs">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button @click="expiringFilter = 'all'; expiringPage = 1; fetchExpiringList()"
+              :class="expiringFilter === 'all' ? 'bg-indigo-600 text-white font-semibold' : 'bg-slate-900 text-slate-300 hover:text-white border border-slate-800'"
+              class="px-2.5 py-1 rounded-lg transition">全部 ({{ expiringCounts.total }})</button>
+            <button @click="expiringFilter = 'pendingDelete'; expiringPage = 1; fetchExpiringList()"
+              :class="expiringFilter === 'pendingDelete' ? 'bg-rose-600 text-white font-semibold' : 'bg-slate-900 text-rose-300 hover:bg-slate-800 border border-slate-800'"
+              class="px-2.5 py-1 rounded-lg transition">🔥 待删 5天内 ({{ expiringCounts.pendingDelete }})</button>
+            <button @click="expiringFilter = 'redemptionPeriod'; expiringPage = 1; fetchExpiringList()"
+              :class="expiringFilter === 'redemptionPeriod' ? 'bg-amber-600 text-white font-semibold' : 'bg-slate-900 text-amber-300 hover:bg-slate-800 border border-slate-800'"
+              class="px-2.5 py-1 rounded-lg transition">⏳ 赎回期 ({{ expiringCounts.redemptionPeriod }})</button>
+            <button @click="expiringFilter = 'released'; expiringPage = 1; fetchExpiringList()"
+              :class="expiringFilter === 'released' ? 'bg-emerald-600 text-white font-semibold' : 'bg-slate-900 text-emerald-300 hover:bg-slate-800 border border-slate-800'"
+              class="px-2.5 py-1 rounded-lg transition">✅ 已释放 ({{ expiringCounts.released }})</button>
+          </div>
+          <button @click="triggerExpiringRecheck" :disabled="expiringRecheckState.is_running"
+            class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-medium transition flex items-center gap-1.5">
+            <span :class="{'animate-spin inline-block': expiringRecheckState.is_running}">🔄</span>
+            <span>{{ expiringRecheckState.is_running ? `复验中 (${expiringRecheckState.checked}/${expiringRecheckState.total})` : '立即复验' }}</span>
+          </button>
+        </div>
+
+        <div class="flex-1 overflow-y-auto p-3 space-y-1.5 text-xs">
+          <div v-if="expiringList.length === 0" class="py-12 text-center text-slate-500">
+            暂无捕获记录，扫描任务进行中时会自动顺手收录 pendingDelete / redemptionPeriod 域名
+          </div>
+          <div v-for="item in expiringList" :key="item.domain"
+            class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/60 border border-slate-800/80 hover:border-slate-700 transition">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <span @click="inspectDomainFromList(item.domain)"
+                class="font-mono font-bold text-sm text-white hover:text-indigo-400 cursor-pointer truncate">{{ item.domain }}</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-mono border"
+                :class="item.epp_status === 'released' ? 'bg-emerald-950/60 text-emerald-300 border-emerald-700/60' : (item.epp_status === 'pendingDelete' ? 'bg-rose-950/60 text-rose-300 border-rose-700/60' : 'bg-amber-950/60 text-amber-300 border-amber-700/60')">
+                {{ item.epp_status }}
+              </span>
+              <span class="text-[11px] text-slate-500 font-mono hidden sm:inline">{{ item.mode }}</span>
+            </div>
+            <div class="flex items-center gap-3 shrink-0 text-[11px] text-slate-400">
+              <span v-if="item.expires_at" class="hidden md:inline font-mono">到期: {{ item.expires_at.slice(0, 10) }}</span>
+              <span class="font-mono">{{ item.last_checked ? item.last_checked.slice(5, 16) : '' }}</span>
+              <button @click="deleteExpiringItem(item.domain)" class="text-slate-500 hover:text-rose-400 px-1" title="移除">🗑️</button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="expiringTotal > 50" class="p-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
+          <span>共 {{ expiringTotal }} 条</span>
+          <div class="flex gap-2">
+            <button @click="expiringPage = Math.max(1, expiringPage - 1); fetchExpiringList()" :disabled="expiringPage <= 1"
+              class="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40">上一页</button>
+            <span>第 {{ expiringPage }} 页</span>
+            <button @click="expiringPage++; fetchExpiringList()" :disabled="expiringPage * 50 >= expiringTotal"
+              class="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40">下一页</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 模态框 6：🔔 飞书群机器人通知设置 -->
+    <div v-if="showFeishuModal"
+      class="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden">
+        <div class="flex items-center justify-between border-b border-slate-800 p-4">
+          <h3 class="text-sm font-bold text-white flex items-center gap-2"><span>🔔</span> 飞书群机器人捡漏通知</h3>
+          <button @click="showFeishuModal = false" class="text-slate-400 hover:text-white px-2 py-1 rounded-lg text-sm">✕</button>
+        </div>
+        <div class="p-4 space-y-3 text-xs">
+          <label class="flex items-center gap-2 cursor-pointer text-slate-200">
+            <input type="checkbox" v-model="feishuForm.enabled" class="rounded border-slate-700 text-indigo-600 focus:ring-0">
+            <span>启用飞书群机器人推送 (释放可注册即刻通知 + 每日巡检日报)</span>
+          </label>
+          <div>
+            <label class="block text-slate-400 mb-1">Webhook 地址 (服务端加密/脱敏保管):</label>
+            <input v-model="feishuForm.webhook" type="text"
+              :placeholder="feishuForm.configured ? '已配置 (' + feishuForm.masked_webhook + ')，留空保持不变' : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'"
+              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500">
+          </div>
+        </div>
+        <div class="p-4 border-t border-slate-800 flex items-center justify-between gap-2 bg-slate-950/40">
+          <button @click="testFeishuWebhook" :disabled="feishuBusy"
+            class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs border border-slate-700 transition">
+            📤 发送测试消息
+          </button>
+          <div class="flex gap-2">
+            <button @click="showFeishuModal = false" class="px-3 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white">取消</button>
+            <button @click="saveFeishuSettings" :disabled="feishuBusy"
+              class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition">
+              💾 保存设置
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Toast -->
     <div v-if="toastMsg"
       class="fixed bottom-6 right-6 z-50 bg-slate-800 text-white px-4 py-2.5 rounded-xl border border-slate-700 shadow-2xl text-xs font-medium flex items-center gap-2">
@@ -3417,15 +3540,128 @@
           }
         };
 
+        const showFeishuModal = ref(false);
+        const feishuBusy = ref(false);
+        const feishuForm = ref({ enabled: true, webhook: '', configured: false, masked_webhook: '' });
+
+        const openFeishuModal = async () => {
+          showFeishuModal.value = true;
+          try {
+            const res = await fetch('/api/settings/feishu');
+            const data = await res.json();
+            if (data.code === 0) {
+              feishuForm.value.enabled = Boolean(data.data.enabled);
+              feishuForm.value.configured = Boolean(data.data.configured);
+              feishuForm.value.masked_webhook = data.data.masked_webhook || '';
+              feishuForm.value.webhook = '';
+            }
+          } catch (e) {}
+        };
+
+        const saveFeishuSettings = async () => {
+          feishuBusy.value = true;
+          try {
+            const res = await fetch('/api/settings/feishu', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'save',
+                enabled: feishuForm.value.enabled,
+                webhook: feishuForm.value.webhook.trim()
+              })
+            });
+            const data = await res.json();
+            showToast(data.msg || '保存成功');
+            if (data.code === 0) showFeishuModal.value = false;
+          } catch (e) {
+            showToast('保存失败');
+          } finally {
+            feishuBusy.value = false;
+          }
+        };
+
+        const testFeishuWebhook = async () => {
+          feishuBusy.value = true;
+          try {
+            const res = await fetch('/api/settings/feishu', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'test',
+                webhook: feishuForm.value.webhook.trim()
+              })
+            });
+            const data = await res.json();
+            showToast(data.code === 0 ? '✅ 飞书测试消息已发送！' : ('❌ 发送失败: ' + data.msg));
+          } catch (e) {
+            showToast('测试请求失败');
+          } finally {
+            feishuBusy.value = false;
+          }
+        };
+
+        const showExpiringModal = ref(false);
+        const expiringList = ref([]);
+        const expiringTotal = ref(0);
+        const expiringPage = ref(1);
+        const expiringFilter = ref('all');
+        const expiringCounts = ref({ pendingDelete: 0, redemptionPeriod: 0, released: 0, total: 0 });
+        const expiringRecheckState = ref({ is_running: false, total: 0, checked: 0, released_count: 0 });
+
+        const fetchExpiringList = async () => {
+          try {
+            const res = await fetch(`/api/expiring/list?epp_status=${encodeURIComponent(expiringFilter.value)}&page=${expiringPage.value}&limit=50`);
+            const data = await res.json();
+            if (data.code === 0) {
+              expiringList.value = data.data.list || [];
+              expiringTotal.value = data.data.total || 0;
+              expiringCounts.value = data.data.counts || expiringCounts.value;
+              expiringRecheckState.value = data.data.recheck_state || expiringRecheckState.value;
+            }
+          } catch (e) {}
+        };
+
+        const openExpiringModal = () => {
+          showExpiringModal.value = true;
+          fetchExpiringList();
+        };
+
+        const triggerExpiringRecheck = async () => {
+          try {
+            const res = await fetch('/api/expiring/recheck_now', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+            const data = await res.json();
+            showToast(data.msg || '已启动复验');
+            fetchExpiringList();
+          } catch (e) { showToast('请求失败'); }
+        };
+
+        const deleteExpiringItem = async (domain) => {
+          try {
+            const res = await fetch('/api/expiring/delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ domain })
+            });
+            const data = await res.json();
+            if (data.code === 0) {
+              fetchExpiringList();
+            }
+          } catch (e) {}
+        };
+
         onMounted(() => {
           initTheme();
           window.addEventListener('keydown', handleKeyDown);
           refreshAll();
+          fetchExpiringList();
           setInterval(() => {
             fetchStats();
             fetchNodes();
             if (openDispatchModal.value || batchRecheckState.value.is_running) {
               fetchBatchRecheckStatus();
+            }
+            if (showExpiringModal.value || expiringRecheckState.value.is_running) {
+              fetchExpiringList();
             }
           }, 2500);
         });
@@ -3459,7 +3695,10 @@
           showInspectorModal, inspectorDomainInput, inspecting, inspectResult, inspectorInputRef, inspectDomainFromList,
           openInspectorModal, closeInspectorModal, runDomainInspect, toggleStarTarget, syncRegisteredTarget, tldFilter,
           showDeleteModal, deleteModalData, isDeleting, confirmDeleteSingle, confirmDeletePage, executeDelete,
-          closeDeleteModal, deleteButtonText
+          closeDeleteModal, deleteButtonText,
+          showExpiringModal, expiringList, expiringTotal, expiringPage, expiringFilter, expiringCounts, expiringRecheckState,
+          openExpiringModal, fetchExpiringList, triggerExpiringRecheck, deleteExpiringItem,
+          showFeishuModal, feishuBusy, feishuForm, openFeishuModal, saveFeishuSettings, testFeishuWebhook
         };
       }
     }).mount('#app');
