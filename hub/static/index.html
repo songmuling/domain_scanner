@@ -1966,8 +1966,9 @@
                   </span>
                   <span class="text-[10px] px-2 py-0.5 rounded font-mono"
                     :class="inspectResult.com.available ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : (inspectResult.com.reason?.includes('ICANN') ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-slate-800 text-slate-400')">
-                    {{ inspectResult.com.available ? '✅ 可立即注册' : (inspectResult.com.reason?.includes('ICANN') ? '⚠️
-                    ICANN 法定保留' : '🔒 已被占用') }}
+                    <template v-if="inspectResult.com.available">✅ 可立即注册</template>
+                    <template v-else-if="inspectResult.com.reason?.includes('ICANN')">⚠️ ICANN 法定保留</template>
+                    <template v-else>🔒 已被占用</template>
                   </span>
                 </div>
 
@@ -2069,8 +2070,9 @@
                   </span>
                   <span class="text-[10px] px-2 py-0.5 rounded font-mono"
                     :class="inspectResult.net.available ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : (inspectResult.net.reason?.includes('ICANN') ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-slate-800 text-slate-400')">
-                    {{ inspectResult.net.available ? '✅ 可立即注册' : (inspectResult.net.reason?.includes('ICANN') ? '⚠️
-                    ICANN 法定保留' : '🔒 已被占用') }}
+                    <template v-if="inspectResult.net.available">✅ 可立即注册</template>
+                    <template v-else-if="inspectResult.net.reason?.includes('ICANN')">⚠️ ICANN 法定保留</template>
+                    <template v-else>🔒 已被占用</template>
                   </span>
                 </div>
 
