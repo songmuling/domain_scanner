@@ -10,6 +10,7 @@ __pycache__/
 **/data/*.db*
 hub/data/*
 !hub/data/icann_reserved.json
+!hub/data/english_words.txt
 domain_hub/data/
 data/
 

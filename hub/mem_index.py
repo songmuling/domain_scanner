@@ -12,6 +12,13 @@ import sqlite3
 import threading
 from collections import OrderedDict
 
+from word_dict import (
+    SEMANTIC_WORD,
+    SEMANTIC_COMBO,
+    SEMANTIC_VARIANT,
+    classify_slug_semantics,
+)
+
 try:
     import numpy as np
     HAS_NUMPY = True
@@ -45,6 +52,9 @@ FLAG_HAS_VOWEL = 1 << 3
 FLAG_IS_CLEAN = 1 << 4
 FLAG_IS_PALINDROME = 1 << 5
 FLAG_IS_PRONOUNCE = 1 << 6
+FLAG_SEM_WORD = 1 << 7
+FLAG_SEM_COMBO = 1 << 8
+FLAG_SEM_VARIANT = 1 << 9
 
 # patterns 位掩码 (覆盖所有常见形态，确保 100% 精准)
 PAT_BITS = {
@@ -151,6 +161,14 @@ def _slug_flags(slug: str, has_vowel: int, is_clean: int, is_pal: int, is_pron: 
         f |= FLAG_IS_PALINDROME
     if is_pron:
         f |= FLAG_IS_PRONOUNCE
+    if has_l and not has_d and not has_h:
+        sem = classify_slug_semantics(slug)
+        if sem & SEMANTIC_WORD:
+            f |= FLAG_SEM_WORD
+        if sem & SEMANTIC_COMBO:
+            f |= FLAG_SEM_COMBO
+        if sem & SEMANTIC_VARIANT:
+            f |= FLAG_SEM_VARIANT
     return f
 
 
@@ -346,6 +364,14 @@ class MemDomainIndex:
                         fl |= FLAG_IS_PALINDROME
                     if is_pron:
                         fl |= FLAG_IS_PRONOUNCE
+                    if has_l and not has_d and not has_h:
+                        sem = classify_slug_semantics(slug)
+                        if sem & SEMANTIC_WORD:
+                            fl |= FLAG_SEM_WORD
+                        if sem & SEMANTIC_COMBO:
+                            fl |= FLAG_SEM_COMBO
+                        if sem & SEMANTIC_VARIANT:
+                            fl |= FLAG_SEM_VARIANT
                     flags_arr[idx] = fl
 
                     if pats_s:
@@ -553,6 +579,8 @@ class MemDomainIndex:
         fl = r["flags"]
         if conds["req_flags"] and (fl & conds["req_flags"]) != conds["req_flags"]:
             return False
+        if conds["req_any_flags"] and (fl & conds["req_any_flags"]) == 0:
+            return False
         if conds["forbid_flags"] and (fl & conds["forbid_flags"]) != 0:
             return False
 
@@ -695,6 +723,17 @@ class MemDomainIndex:
             if params.get("pronounceable", ["0"])[0] == "1":
                 req_flags |= FLAG_IS_PRONOUNCE
 
+            semantic_str = params.get("semantic", [""])[0].strip().lower()
+            req_any_flags = 0
+            if semantic_str == "word":
+                req_any_flags = FLAG_SEM_WORD
+            elif semantic_str == "combo":
+                req_any_flags = FLAG_SEM_COMBO
+            elif semantic_str == "variant":
+                req_any_flags = FLAG_SEM_VARIANT
+            elif semantic_str in ("any", "all_sem", "worthy"):
+                req_any_flags = FLAG_SEM_WORD | FLAG_SEM_COMBO | FLAG_SEM_VARIANT
+
             # 搜索与模板
             literal_sub = ""
             tpl_regex_compiled = None
@@ -806,6 +845,7 @@ class MemDomainIndex:
                 "status_u8": status_u8,
                 "mode_ids": mode_ids,
                 "req_flags": req_flags,
+                "req_any_flags": req_any_flags,
                 "forbid_flags": forbid_flags,
                 "tld_u8": tld_u8,
                 "exclude_mask": exclude_mask,
@@ -854,6 +894,8 @@ class MemDomainIndex:
 
             if req_flags:
                 mask &= ((self.flags & req_flags) == req_flags)
+            if req_any_flags:
+                mask &= ((self.flags & req_any_flags) != 0)
             if forbid_flags:
                 mask &= ((self.flags & forbid_flags) == 0)
 

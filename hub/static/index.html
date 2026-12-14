@@ -1024,6 +1024,11 @@
               class="bg-slate-900 border border-slate-700/80 rounded-lg px-2 py-1 text-slate-200 text-xs focus:outline-none focus:border-indigo-500">
               <option v-for="opt in patternOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
             </select>
+            <select v-model="filterSemantic" @change="page = 1; fetchDomains()"
+              class="bg-slate-900 border border-slate-700/80 rounded-lg px-2 py-1 text-slate-200 text-xs focus:outline-none focus:border-indigo-500"
+              title="英文单词与双词根语义筛选">
+              <option v-for="opt in semanticOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            </select>
           </div>
         </div>
 
@@ -2445,7 +2450,16 @@
         const filterSeqCount = ref('');
         const filterSeqDir = ref('any');
         const filterPattern = ref('');
+        const filterSemantic = ref('');
         const isPronounceable = ref(false);
+
+        const semanticOptions = [
+          { value: '', label: '不限语义' },
+          { value: 'worthy', label: '✨ 单词+双词根精选' },
+          { value: 'word', label: '📖 纯英文单词' },
+          { value: 'combo', label: '🧩 双词根组合' },
+          { value: 'variant', label: '💎 词根+x/s变体' }
+        ];
 
         const repeatOptions = [
           { value: '', label: '不限连字' },
@@ -2517,6 +2531,7 @@
             filterRepeat.value ||
             filterSeqCount.value ||
             filterPattern.value ||
+            filterSemantic.value ||
             isPronounceable.value ||
             searchKeyword.value ||
             prefixFilter.value ||
@@ -2549,6 +2564,10 @@
             const patObj = (patternOptions.value || []).find(p => p.value === filterPattern.value);
             if (patObj) parts.push(patObj.label.split(' ')[1] || patObj.label);
           }
+          if (filterSemantic.value) {
+            const semObj = semanticOptions.find(s => s.value === filterSemantic.value);
+            if (semObj) parts.push(semObj.label.split(' ')[1] || semObj.label);
+          }
           if (isPronounceable.value) parts.push('双拼');
           if (hasVowel.value) parts.push('元音');
           if (excludeRare.value) parts.push('避冷门');
@@ -2575,6 +2594,7 @@
           filterSeqCount.value = '';
           filterSeqDir.value = 'any';
           filterPattern.value = '';
+          filterSemantic.value = '';
           isPronounceable.value = false;
           currentMode.value = '';
           searchKeyword.value = '';
@@ -3291,6 +3311,7 @@
               seq_count: filterSeqCount.value,
               seq_dir: filterSeqDir.value,
               pattern: filterPattern.value,
+              semantic: filterSemantic.value,
               pronounceable: isPronounceable.value ? '1' : '0',
               page: page.value,
               limit: limit.value,
@@ -3853,7 +3874,7 @@
           prefixFilter, suffixFilter, excludeFilter, toggleQuickExclude, hasVowel, excludeRare, modeOptions,
           onlyStarred, toggleOnlyStarred, filterLengths, filterLetter, filterDigit, filterHyphen,
           filterRepeat, repeatOptions, filterSeqCount, seqCountOptions, filterSeqDir, seqDirOptions,
-          filterPattern, patternOptions, patternFamilyOptions, isPronounceable,
+          filterPattern, patternOptions, patternFamilyOptions, filterSemantic, semanticOptions, isPronounceable,
           hasActiveFilter, activeFilterSummary, resetFilters, selectModeFromStats,
           selectAllAssets, activeModeFilter, clearModeFilter, formatCompactNumber, modeStatsList,
           openDispatchModal, dispatching, dispatchForm, selectedNodeList,
