@@ -829,7 +829,7 @@ class BloomFilter:
         m = self.m_bits
         bs = self.bitset
         for i in range(self.k_hashes):
-            bit = (h1 + i * h2) % m
+            bit = ((h1 + i * h2) & 0xFFFFFFFFFFFFFFFF) % m
             if not (bs[bit >> 3] & (1 << (bit & 7))):
                 return False
         return True
