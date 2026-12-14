@@ -1369,62 +1369,6 @@ def get_or_build_bloom_bytes(target_mode: str = ""):
         if len(_BLOOM_CACHE) >= 4:
             _BLOOM_CACHE.clear()
         _BLOOM_CACHE[mode_key] = (cur_ver, payload, len(doms))
-        return payload, len(doms):
-    """后台异步加载千万级全内存列式位图索引（不阻塞主端口启动，加载完毕后自动接管查询）"""
-    if MEM_INDEX is None or not HAS_NUMPY:
-        print(f"[{get_beijing_time_str()}] [MemIndex] 未检测到 NumPy，将继续使用 SQLite 引擎")
-        return
-    def _loader():
-        time.sleep(1.0)
-        try:
-            print(f"[{get_beijing_time_str()}] [MemIndex] 正在后台预加载全内存列式位图搜索引擎...")
-            ok = MEM_INDEX.load_from_sqlite(DB_PATH)
-            if ok:
-                print(f"[{get_beijing_time_str()}] ⚡ [MemIndex] 全内存列式位图引擎就绪: 已加载 {MEM_INDEX.count:,} 条资产 (耗时 {MEM_INDEX.load_cost}s)")
-        except Exception as e:
-            sys.stderr.write(f"[{get_beijing_time_str()}] [MemIndex] 加载异常 (已自动降级为 SQLite): {e}\n")
-    threading.Thread(target=_loader, daemon=True).start()
-
-start_mem_index_loader()
-
-_BLOOM_LOCK = threading.Lock()
-_BLOOM_CACHE = {}  # mode_key -> (mutation_ver, bytes_payload, item_count)
-
-def get_or_build_bloom_bytes(target_mode: str = ""):
-    """获取或构建针对指定 mode 的本地已收录资产布隆过滤器 (带并发单飞与内存缓存)"""
-    mode_key = target_mode if (target_mode and target_mode != "all" and not target_mode.startswith("tpl_")) else "__all__"
-    with _STATS_LOCK:
-        cur_ver = _STATS_MUTATION_VER
-
-    with _BLOOM_LOCK:
-        cached = _BLOOM_CACHE.get(mode_key)
-        if cached and cached[0] == cur_ver:
-            return cached[1], cached[2]
-
-        # 优先从 MemDomainIndex 极速构建
-        if MEM_INDEX is not None and MEM_INDEX.ready:
-            res = MEM_INDEX.build_bloom_bytes("" if mode_key == "__all__" else mode_key)
-            if res is not None:
-                payload, cnt, _ = res
-                if len(_BLOOM_CACHE) >= 4:
-                    _BLOOM_CACHE.clear()
-                _BLOOM_CACHE[mode_key] = (cur_ver, payload, cnt)
-                return payload, cnt
-
-        # 降级：从 SQLite 读取
-        with get_db() as conn:
-            cur = conn.cursor()
-            if mode_key == "__all__":
-                cur.execute("SELECT domain FROM domains WHERE status IN ('available', 'purchased');")
-            else:
-                cur.execute("SELECT domain FROM domains WHERE mode = ? AND status IN ('available', 'purchased');", (mode_key,))
-            doms = [r[0] for r in cur.fetchall()]
-        if build_bloom_from_domains is None:
-            return b"", 0
-        payload = build_bloom_from_domains(doms)
-        if len(_BLOOM_CACHE) >= 4:
-            _BLOOM_CACHE.clear()
-        _BLOOM_CACHE[mode_key] = (cur_ver, payload, len(doms))
         return payload, len(doms)
 
 def get_current_token():
