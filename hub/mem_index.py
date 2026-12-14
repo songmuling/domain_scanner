@@ -6,6 +6,8 @@
 import os
 import re
 import time
+import struct
+import hashlib
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -995,3 +997,74 @@ class MemDomainIndex:
         self._query_cache.move_to_end(key)
         while len(self._query_cache) > 128:
             self._query_cache.popitem(last=False)
+
+    def build_bloom_bytes(self, target_mode: str = ""):
+        """
+        基于内存索引急速构建标准二进制布隆过滤器 (格式: b'BLMF' + uint64 m_bits + uint32 k_hashes + bitset)
+        仅收录 status 为 available / purchased 的本地资产，返回 (bytes_payload, item_count, ver)
+        """
+        with self.lock:
+            if not self.ready:
+                return None
+            ver = self._mutation_ver
+            mask = (self.status == STATUS_AVAILABLE) | (self.status == STATUS_PURCHASED)
+            if target_mode and target_mode != "all" and not target_mode.startswith("tpl:"):
+                mid = self.mode_to_id.get(target_mode)
+                if mid is None:
+                    doms = []
+                else:
+                    mask &= (self.mode_id == mid)
+                    idxs = np.flatnonzero(mask)
+                    doms = [self.domains_list[int(i)] for i in idxs]
+            else:
+                idxs = np.flatnonzero(mask)
+                doms = [self.domains_list[int(i)] for i in idxs]
+
+            for r in self.recent_rows:
+                if r["status"] in (STATUS_AVAILABLE, STATUS_PURCHASED):
+                    if not target_mode or target_mode == "all" or target_mode.startswith("tpl:") or self.id_to_mode[r["mode_id"]] == target_mode:
+                        doms.append(r["domain"])
+
+        payload = build_bloom_from_domains(doms)
+        return payload, len(doms), ver
+
+
+def build_bloom_from_domains(domains_list) -> bytes:
+    """将域名列表编码为 BLMF 二进制布隆过滤器 (16 bits/item, k=11, 误判率 < 0.05%)"""
+    n = len(domains_list)
+    k_hashes = 11
+    m_bits = max(65536, n * 16)
+    m_bits = ((m_bits + 7) // 8) * 8
+    header = struct.pack("<4sQI", b"BLMF", m_bits, k_hashes)
+
+    if n == 0:
+        return header + bytes(m_bits // 8)
+
+    b2 = hashlib.blake2b
+    unpack_2q = struct.Struct("<QQ").unpack
+
+    if HAS_NUMPY:
+        u8 = np.zeros(m_bits // 8, dtype=np.uint8)
+        batch_sz = 200000
+        for start in range(0, n, batch_sz):
+            chunk = domains_list[start:start + batch_sz]
+            cnt = len(chunk)
+            arr = np.fromiter(
+                (x for d in chunk for x in unpack_2q(b2(d.encode("ascii", "ignore"), digest_size=16).digest())),
+                dtype=np.uint64,
+                count=cnt * 2
+            ).reshape(cnt, 2)
+            h1 = arr[:, 0]
+            h2 = arr[:, 1]
+            for i in range(k_hashes):
+                bits = (h1 + np.uint64(i) * h2) % np.uint64(m_bits)
+                np.bitwise_or.at(u8, bits >> np.uint64(3), np.uint8(1) << (bits & np.uint64(7)))
+        return header + u8.tobytes()
+
+    ba = bytearray(m_bits // 8)
+    for d in domains_list:
+        h1, h2 = unpack_2q(b2(d.encode("ascii", "ignore"), digest_size=16).digest())
+        for i in range(k_hashes):
+            bit = (h1 + i * h2) % m_bits
+            ba[bit >> 3] |= (1 << (bit & 7))
+    return header + bytes(ba)

@@ -24,7 +24,7 @@ import signal
 import uuid
 
 # 客户端统一版本号 (每次 git commit 时由 .git/hooks/pre-commit 自动刷新为提交时刻的真实时间戳)
-AGENT_VERSION = "26.1117.1008"
+AGENT_VERSION = "26.1214.1600"
 
 # 引入核心扫描器引擎 (优先同目录 scanner.py，保证 agent 独立自包含)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -148,6 +148,15 @@ class ScanWorker:
         self.filter_config = self.task_info.get("storage_filter") or None
         if self.filter_config and self.filter_config.get("enabled"):
             print(f"[*] 🎯 启动前置精选规则排查模式 (不符合规则域名本地微秒级跳过，仅送检精品)")
+
+        self.bloom = None
+        if self.task_info.get("skip_existing"):
+            print(f"[*] ⚡ 已开启【跳过本地已收录资产】，正在向 Hub 拉取布隆过滤器...")
+            self.bloom = self.hub.fetch_existing_bloom(self.mode)
+            if self.bloom:
+                print(f"[√] 布隆过滤器加载就绪 (内存仅 {len(self.bloom.bitset)/1048576:.2f} MB)，将自动跳过本地已有域名！")
+            else:
+                print(f"[!] 拉取布隆过滤器失败，将降级为全量正常扫描")
 
         if self.start_idx is not None and self.end_idx is not None:
             start_idx = self.start_idx
@@ -285,6 +294,23 @@ class ScanWorker:
                         last_dom = domain
                         continue
 
+                    # ⚡ 本地已收录资产前置跳过：命中有库布隆过滤器则直接跳过，省去 DNS/RDAP 查询
+                    if self.bloom and self.bloom.contains(domain):
+                        self.checked_count += 1
+                        submitted_count += 1
+                        last_dom = domain
+                        if self.checked_count % 2000 == 0:
+                            now = time.time()
+                            delta_t = now - self._last_time
+                            if delta_t >= 2.0:
+                                self.speed = round((self.checked_count - self._last_count) / delta_t, 1)
+                                self._last_time = now
+                                self._last_count = self.checked_count
+                            if now - last_ckpt_save >= 5.0 and last_dom:
+                                scanner.save_checkpoint(ckpt_file, last_dom, self.checked_count, self.found_count)
+                                last_ckpt_save = now
+                        continue
+
                     fut = executor.submit(scanner.check_single_domain, domain)
                     in_flight.add(fut)
                     submitted_count += 1
@@ -377,6 +403,26 @@ class HubClient:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def fetch_existing_bloom(self, mode: str, timeout=60):
+        import urllib.parse
+        url = f"{self.hub_url}/api/agent/existing_bloom?mode={urllib.parse.quote(mode or '')}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "X-Hub-Token": self.token
+            }
+        )
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read()
+                    return scanner.BloomFilter.from_bytes(raw)
+            except Exception as e:
+                print(f"[!] 拉取布隆过滤器异常 (尝试 {attempt+1}/2): {e}")
+                time.sleep(2.0)
+        return None
 
     def register(self):
         payload = {

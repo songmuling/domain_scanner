@@ -27,10 +27,11 @@ import threading
 import concurrent.futures
 
 try:
-    from mem_index import MemDomainIndex, HAS_NUMPY
+    from mem_index import MemDomainIndex, HAS_NUMPY, build_bloom_from_domains
 except ImportError:
     MemDomainIndex = None
     HAS_NUMPY = False
+    build_bloom_from_domains = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -974,6 +975,15 @@ def init_db_and_token():
                     except Exception:
                         pass
 
+            for col, col_type in [
+                ("skip_existing", "INTEGER DEFAULT 0")
+            ]:
+                if col not in task_cols:
+                    try:
+                        conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type};")
+                    except Exception:
+                        pass
+
             # 自动迁移 task_assignments 旧表结构
             cur.execute("PRAGMA table_info(task_assignments);")
             assign_cols = {row["name"] for row in cur.fetchall()}
@@ -1320,6 +1330,102 @@ def start_mem_index_loader():
     threading.Thread(target=_loader, daemon=True).start()
 
 start_mem_index_loader()
+
+_BLOOM_LOCK = threading.Lock()
+_BLOOM_CACHE = {}  # mode_key -> (mutation_ver, bytes_payload, item_count)
+
+def get_or_build_bloom_bytes(target_mode: str = ""):
+    """获取或构建针对指定 mode 的本地已收录资产布隆过滤器 (带并发单飞与内存缓存)"""
+    mode_key = target_mode if (target_mode and target_mode != "all" and not target_mode.startswith("tpl_")) else "__all__"
+    with _STATS_LOCK:
+        cur_ver = _STATS_MUTATION_VER
+
+    with _BLOOM_LOCK:
+        cached = _BLOOM_CACHE.get(mode_key)
+        if cached and cached[0] == cur_ver:
+            return cached[1], cached[2]
+
+        # 优先从 MemDomainIndex 极速构建
+        if MEM_INDEX is not None and MEM_INDEX.ready:
+            res = MEM_INDEX.build_bloom_bytes("" if mode_key == "__all__" else mode_key)
+            if res is not None:
+                payload, cnt, _ = res
+                if len(_BLOOM_CACHE) >= 4:
+                    _BLOOM_CACHE.clear()
+                _BLOOM_CACHE[mode_key] = (cur_ver, payload, cnt)
+                return payload, cnt
+
+        # 降级：从 SQLite 读取
+        with get_db() as conn:
+            cur = conn.cursor()
+            if mode_key == "__all__":
+                cur.execute("SELECT domain FROM domains WHERE status IN ('available', 'purchased');")
+            else:
+                cur.execute("SELECT domain FROM domains WHERE mode = ? AND status IN ('available', 'purchased');", (mode_key,))
+            doms = [r[0] for r in cur.fetchall()]
+        if build_bloom_from_domains is None:
+            return b"", 0
+        payload = build_bloom_from_domains(doms)
+        if len(_BLOOM_CACHE) >= 4:
+            _BLOOM_CACHE.clear()
+        _BLOOM_CACHE[mode_key] = (cur_ver, payload, len(doms))
+        return payload, len(doms):
+    """后台异步加载千万级全内存列式位图索引（不阻塞主端口启动，加载完毕后自动接管查询）"""
+    if MEM_INDEX is None or not HAS_NUMPY:
+        print(f"[{get_beijing_time_str()}] [MemIndex] 未检测到 NumPy，将继续使用 SQLite 引擎")
+        return
+    def _loader():
+        time.sleep(1.0)
+        try:
+            print(f"[{get_beijing_time_str()}] [MemIndex] 正在后台预加载全内存列式位图搜索引擎...")
+            ok = MEM_INDEX.load_from_sqlite(DB_PATH)
+            if ok:
+                print(f"[{get_beijing_time_str()}] ⚡ [MemIndex] 全内存列式位图引擎就绪: 已加载 {MEM_INDEX.count:,} 条资产 (耗时 {MEM_INDEX.load_cost}s)")
+        except Exception as e:
+            sys.stderr.write(f"[{get_beijing_time_str()}] [MemIndex] 加载异常 (已自动降级为 SQLite): {e}\n")
+    threading.Thread(target=_loader, daemon=True).start()
+
+start_mem_index_loader()
+
+_BLOOM_LOCK = threading.Lock()
+_BLOOM_CACHE = {}  # mode_key -> (mutation_ver, bytes_payload, item_count)
+
+def get_or_build_bloom_bytes(target_mode: str = ""):
+    """获取或构建针对指定 mode 的本地已收录资产布隆过滤器 (带并发单飞与内存缓存)"""
+    mode_key = target_mode if (target_mode and target_mode != "all" and not target_mode.startswith("tpl_")) else "__all__"
+    with _STATS_LOCK:
+        cur_ver = _STATS_MUTATION_VER
+
+    with _BLOOM_LOCK:
+        cached = _BLOOM_CACHE.get(mode_key)
+        if cached and cached[0] == cur_ver:
+            return cached[1], cached[2]
+
+        # 优先从 MemDomainIndex 极速构建
+        if MEM_INDEX is not None and MEM_INDEX.ready:
+            res = MEM_INDEX.build_bloom_bytes("" if mode_key == "__all__" else mode_key)
+            if res is not None:
+                payload, cnt, _ = res
+                if len(_BLOOM_CACHE) >= 4:
+                    _BLOOM_CACHE.clear()
+                _BLOOM_CACHE[mode_key] = (cur_ver, payload, cnt)
+                return payload, cnt
+
+        # 降级：从 SQLite 读取
+        with get_db() as conn:
+            cur = conn.cursor()
+            if mode_key == "__all__":
+                cur.execute("SELECT domain FROM domains WHERE status IN ('available', 'purchased');")
+            else:
+                cur.execute("SELECT domain FROM domains WHERE mode = ? AND status IN ('available', 'purchased');", (mode_key,))
+            doms = [r[0] for r in cur.fetchall()]
+        if build_bloom_from_domains is None:
+            return b"", 0
+        payload = build_bloom_from_domains(doms)
+        if len(_BLOOM_CACHE) >= 4:
+            _BLOOM_CACHE.clear()
+        _BLOOM_CACHE[mode_key] = (cur_ver, payload, len(doms))
+        return payload, len(doms)
 
 def get_current_token():
     env_token = os.environ.get("HUB_TOKEN", "").strip()
@@ -2130,7 +2236,7 @@ class HubHandler(BaseHTTPRequestHandler):
 
                 # 全局活跃任务列表 (轻量 tasks 表)
                 cur.execute("""
-                SELECT t.task_id, t.mode, t.template, t.suffix, t.threads, t.status, t.storage_filter, datetime(t.created_at, '+8 hours') as created_at,
+                SELECT t.task_id, t.mode, t.template, t.suffix, t.threads, t.status, t.storage_filter, COALESCE(t.skip_existing, 0) as skip_existing, datetime(t.created_at, '+8 hours') as created_at,
                        COUNT(DISTINCT a.id) as total_shards,
                        SUM(CASE WHEN a.status = 'running' THEN 1 ELSE 0 END) as running_shards,
                        SUM(CASE WHEN a.status = 'completed' THEN 1 ELSE 0 END) as completed_shards,
@@ -2370,6 +2476,21 @@ class HubHandler(BaseHTTPRequestHandler):
             self.send_json({"code": 0, "data": BATCH_RECHECK_STATE})
             return
 
+        # 9. Agent 拉取本地已收录资产布隆过滤器 (用于扫描前快速跳过本地已有域名)
+        if path == "/api/agent/existing_bloom":
+            if not self.verify_agent_token():
+                self.send_json({"code": 401, "msg": "Unauthorized: 无效或缺失 Token"}, 401)
+                return
+            t_mode = params.get("mode", [""])[0].strip()
+            payload, cnt = get_or_build_bloom_bytes(t_mode)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("X-Bloom-Count", str(cnt))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         self.send_error(404, "Endpoint Not Found")
 
     def do_POST(self):
@@ -2519,7 +2640,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     SELECT a.id as assign_id, a.task_id, a.shard_num, a.shard_total, a.status as assign_status, a.scanned as assign_scanned,
                            a.start_idx, a.end_idx, a.total as assign_total, a.is_aid, a.aid_for, a.parent_task_id,
                            t.mode, t.length, t.use_letters, t.use_digits, t.use_hyphen, t.reset_checkpoint, t.suffix, t.threads, t.status as task_status,
-                           t.storage_filter, t.template
+                           t.storage_filter, t.template, COALESCE(t.skip_existing, 0) as skip_existing
                     FROM task_assignments a
                     JOIN tasks t ON a.task_id = t.task_id
                     WHERE a.node_id = ?
@@ -2584,7 +2705,8 @@ class HubHandler(BaseHTTPRequestHandler):
                                 "aid_for": assign_row["aid_for"] if "aid_for" in row_keys and assign_row["aid_for"] is not None else "",
                                 "storage_filter": filter_cfg,
                                 "task_type": "template" if "template" in row_keys and assign_row["template"] else "standard",
-                                "template": assign_row["template"] if "template" in row_keys and assign_row["template"] else ""
+                                "template": assign_row["template"] if "template" in row_keys and assign_row["template"] else "",
+                                "skip_existing": bool(assign_row["skip_existing"]) if "skip_existing" in row_keys and assign_row["skip_existing"] is not None else False
                             }
 
                     # 3. 分片处于 pending 状态，立即下发 START
@@ -2614,7 +2736,8 @@ class HubHandler(BaseHTTPRequestHandler):
                             "aid_for": assign_row["aid_for"] if "aid_for" in row_keys and assign_row["aid_for"] is not None else "",
                             "storage_filter": filter_cfg,
                             "task_type": "template" if "template" in row_keys and assign_row["template"] else "standard",
-                            "template": assign_row["template"] if "template" in row_keys and assign_row["template"] else ""
+                            "template": assign_row["template"] if "template" in row_keys and assign_row["template"] else "",
+                            "skip_existing": bool(assign_row["skip_existing"]) if "skip_existing" in row_keys and assign_row["skip_existing"] is not None else False
                         }
                         with get_db() as conn:
                             conn.execute("UPDATE task_assignments SET status = 'running', updated_at = CURRENT_TIMESTAMP WHERE id = ?;", (assign_row["assign_id"],))
@@ -2630,7 +2753,7 @@ class HubHandler(BaseHTTPRequestHandler):
                             cur = conn.cursor()
                             # 查找当前是否有正在运行的根主任务
                             cur.execute("""
-                            SELECT task_id, mode, length, use_letters, use_digits, use_hyphen, suffix, threads, storage_filter
+                            SELECT task_id, mode, length, use_letters, use_digits, use_hyphen, suffix, threads, storage_filter, COALESCE(skip_existing, 0) as skip_existing
                             FROM tasks
                             WHERE status = 'running' AND (is_aid = 0 OR is_aid IS NULL)
                             ORDER BY created_at DESC LIMIT 1;
@@ -2698,17 +2821,18 @@ class HubHandler(BaseHTTPRequestHandler):
                                             INSERT INTO tasks (
                                                 task_id, mode, length, use_letters, use_digits, use_hyphen,
                                                 reset_checkpoint, suffix, threads, target_nodes, status,
-                                                is_aid, parent_task_id, storage_filter
+                                                is_aid, parent_task_id, storage_filter, skip_existing
                                             ) VALUES (
                                                 ?, ?, ?, ?, ?, ?,
                                                 0, ?, ?, ?, 'running',
-                                                1, ?, ?
+                                                1, ?, ?, ?
                                             );
                                             """, (
                                                 aid_task_id, parent_task["mode"], parent_task["length"],
                                                 parent_task["use_letters"], parent_task["use_digits"], parent_task["use_hyphen"],
                                                 parent_task["suffix"], parent_task["threads"], json.dumps([node_id]),
-                                                p_task_id, parent_task["storage_filter"] if "storage_filter" in parent_task.keys() else None
+                                                p_task_id, parent_task["storage_filter"] if "storage_filter" in parent_task.keys() else None,
+                                                parent_task["skip_existing"] if "skip_existing" in parent_task.keys() else 0
                                             ))
 
                                             # 3. 记录援助分片到 task_assignments
@@ -2747,7 +2871,8 @@ class HubHandler(BaseHTTPRequestHandler):
                                                 "shard_total": cand["shard_total"],
                                                 "threads": parent_task["threads"],
                                                 "is_aid": True,
-                                                "aid_for": cand["node_id"]
+                                                "aid_for": cand["node_id"],
+                                                "skip_existing": bool(parent_task["skip_existing"]) if "skip_existing" in parent_task.keys() else False
                                             }
                                             print(f"[{get_beijing_time_str()}] ⚡ 触发尾部工作窃取：空闲节点 【{node_id}】 接力援助慢节点 【{cand['node_id']}】，分流尾部区间 [{slice_start:,} ~ {slice_end:,}] (共 {slice_size:,} 个域名)")
                                             break
@@ -2936,6 +3061,7 @@ class HubHandler(BaseHTTPRequestHandler):
 
             storage_filter = data.get("storage_filter")
             storage_filter_json = json.dumps(storage_filter, ensure_ascii=False) if storage_filter else None
+            skip_existing = bool(data.get("skip_existing", False))
 
             task_id = f"task_{int(datetime.now().timestamp())}_{mode}"
             shard_total = len(selected_nodes)
@@ -2962,9 +3088,9 @@ class HubHandler(BaseHTTPRequestHandler):
 
                 # 创建新任务
                 conn.execute("""
-                INSERT INTO tasks (task_id, mode, length, use_letters, use_digits, use_hyphen, reset_checkpoint, suffix, threads, target_nodes, status, storage_filter, template)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?);
-                """, (task_id, mode, length, 1 if use_letters else 0, 1 if use_digits else 0, 1 if use_hyphen else 0, 1 if reset_checkpoint else 0, suffix, threads, json.dumps(selected_nodes), storage_filter_json, template_str))
+                INSERT INTO tasks (task_id, mode, length, use_letters, use_digits, use_hyphen, reset_checkpoint, suffix, threads, target_nodes, status, storage_filter, template, skip_existing)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?);
+                """, (task_id, mode, length, 1 if use_letters else 0, 1 if use_digits else 0, 1 if use_hyphen else 0, 1 if reset_checkpoint else 0, suffix, threads, json.dumps(selected_nodes), storage_filter_json, template_str, 1 if skip_existing else 0))
 
                 # 自动为每个勾选的节点分配对应分片 (1/N ... N/N)
                 for idx, n_id in enumerate(selected_nodes, start=1):
@@ -2977,6 +3103,9 @@ class HubHandler(BaseHTTPRequestHandler):
                     """, (task_id, n_id, idx, shard_total, start_idx, end_idx, total_count))
 
                 conn.commit()
+
+            if skip_existing:
+                threading.Thread(target=get_or_build_bloom_bytes, args=(mode,), daemon=True).start()
 
             self.send_json({
                 "code": 0,
@@ -3017,6 +3146,9 @@ class HubHandler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE tasks SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE status = 'running';")
                     conn.execute("UPDATE task_assignments SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE status = 'running';")
                 conn.commit()
+
+            if skip_existing:
+                threading.Thread(target=get_or_build_bloom_bytes, args=(mode,), daemon=True).start()
 
             self.send_json({"code": 0, "msg": "任务停止指令已广播给所有 Agent"})
             return

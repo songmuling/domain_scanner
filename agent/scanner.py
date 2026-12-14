@@ -13,6 +13,8 @@ import re
 import ssl
 import time
 import json
+import struct
+import hashlib
 import socket
 import threading
 import urllib.request
@@ -766,4 +768,35 @@ def matches_filter(domain, filter_config):
         return True
 
     return False
+
+
+class BloomFilter:
+    """零第三方依赖的紧凑布隆过滤器，用于扫描前极速跳过 Hub 本地已收录的域名"""
+
+    _UNPACK_2Q = struct.Struct("<QQ").unpack
+
+    def __init__(self, m_bits: int, k_hashes: int, bitset: bytes):
+        self.m_bits = m_bits
+        self.k_hashes = k_hashes
+        self.bitset = memoryview(bitset)
+
+    @classmethod
+    def from_bytes(cls, raw: bytes):
+        if not raw or len(raw) < 16 or raw[:4] != b"BLMF":
+            return None
+        magic, m_bits, k_hashes = struct.unpack("<4sQI", raw[:16])
+        expected_bytes = m_bits // 8
+        if len(raw) < 16 + expected_bytes or m_bits <= 0 or k_hashes <= 0:
+            return None
+        return cls(m_bits, k_hashes, raw[16:16 + expected_bytes])
+
+    def contains(self, domain: str) -> bool:
+        h1, h2 = self._UNPACK_2Q(hashlib.blake2b(domain.encode("ascii", "ignore"), digest_size=16).digest())
+        m = self.m_bits
+        bs = self.bitset
+        for i in range(self.k_hashes):
+            bit = (h1 + i * h2) % m
+            if not (bs[bit >> 3] & (1 << (bit & 7))):
+                return False
+        return True
 

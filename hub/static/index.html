@@ -652,6 +652,10 @@
                 class="px-2 py-0.5 rounded bg-emerald-600/30 border border-emerald-500/50 text-emerald-300 text-[10px] font-bold whitespace-nowrap">
                 🎯 精选先筛后查
               </span>
+              <span v-if="t.skip_existing"
+                class="px-2 py-0.5 rounded bg-sky-600/30 border border-sky-500/50 text-sky-300 text-[10px] font-bold whitespace-nowrap">
+                ⚡ 跳过已有
+              </span>
               <span class="px-2 py-0.5 text-[11px] rounded bg-slate-800/80 text-slate-300 border border-slate-700/60 font-mono task-nodes whitespace-nowrap">
                 {{ t.running_shards || 0 }}/{{ t.total_shards || 0 }} 节点运行中
               </span>
@@ -1485,6 +1489,19 @@
                 </div>
               </div>
             </div>
+          </div>
+
+          <!-- 跳过本地已有域名开关 (常规与模板模式共用) -->
+          <div v-if="dispatchForm.mode_type !== 'recheck'"
+            class="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+            <label class="flex items-start gap-2 cursor-pointer text-slate-200">
+              <input type="checkbox" v-model="dispatchForm.skip_existing"
+                class="rounded border-slate-700 text-indigo-600 focus:ring-0 mt-0.5">
+              <div>
+                <span class="font-medium block">⚡ 跳过本地已收录资产 <span class="text-[10px] text-emerald-400 font-normal">(推荐 · 补漏扫新省算力)</span></span>
+                <span class="text-[10px] text-slate-500 block mt-0.5">自动拉取本地已存 available/purchased 布隆过滤器，微秒级跳过库中已有域名，绝不重复查；若需全量重刷请取消勾选</span>
+              </div>
+            </label>
           </div>
 
           <!-- 节点勾选列表 (严格区分在线与离线节点) -->
@@ -2608,6 +2625,7 @@
           use_digits: false,
           use_hyphen: true,
           reset_checkpoint: false,
+          skip_existing: true,
           threads: 25,
           suffix: 'com',
           storage_filter: {
@@ -3097,7 +3115,8 @@
                 suffix: dispatchForm.value.suffix,
                 threads: Number(dispatchForm.value.threads),
                 nodes: validSelected,
-                storage_filter: isTemplate ? null : filterPayload
+                storage_filter: isTemplate ? null : filterPayload,
+                skip_existing: Boolean(dispatchForm.value.skip_existing)
               })
             });
             const data = await res.json();
