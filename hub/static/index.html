@@ -186,6 +186,11 @@
       border-color: #a5b4fc !important;
       color: #3730a3 !important;
     }
+    html:not(.dark) .active-task-banner .task-skip-badge {
+      background-color: #e0f2fe !important;
+      border-color: #7dd3fc !important;
+      color: #0369a1 !important;
+    }
     html:not(.dark) .active-task-banner .task-nodes {
       background-color: #ffffff !important;
       border-color: #cbd5e1 !important;
@@ -667,7 +672,7 @@
                 🎯 精选先筛后查
               </span>
               <span v-if="t.skip_existing"
-                class="px-2 py-0.5 rounded bg-sky-600/30 border border-sky-500/50 text-sky-300 text-[10px] font-bold whitespace-nowrap">
+                class="px-2 py-0.5 rounded bg-sky-600/30 border border-sky-500/50 text-sky-300 text-[10px] font-bold whitespace-nowrap task-skip-badge">
                 ⚡ 跳过已有
               </span>
               <span class="px-2 py-0.5 text-[11px] rounded bg-slate-800/80 text-slate-300 border border-slate-700/60 font-mono task-nodes whitespace-nowrap">
