@@ -10,6 +10,7 @@ services:
       - ./data:/app/data
       - ./server.py:/app/server.py
       - ./mem_index.py:/app/mem_index.py
+      - ./word_dict.py:/app/word_dict.py
       - ./static:/app/static
     command: sh -c "python -c 'import numpy' 2>/dev/null || pip install --no-cache-dir -q numpy; exec python server.py 8088"
     environment:
